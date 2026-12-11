@@ -3,9 +3,9 @@ import { Game } from './game/Game';
 import { showIntro } from './intro';
 
 const root = document.getElementById('app')!;
-const game = new Game(root);
-// Заставка поверх меню; гра тим часом вантажиться під нею.
+// Заставка поверх меню (ставиться першою, щоб меню не мигнуло); гра тим часом вантажиться під нею.
 void showIntro();
+const game = new Game(root);
 game.start().catch((err) => {
   console.error(err);
   root.textContent = 'Не вдалося запустити гру: ' + String(err);

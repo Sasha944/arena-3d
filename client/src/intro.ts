@@ -19,21 +19,27 @@ const TITLE_AT = 3.84;
 const INTRO_LENGTH = 5.6;
 
 export async function showIntro(): Promise<void> {
+  // Заставку ставимо одразу, синхронно — щоб меню гри не мигнуло під нею, поки перевіряємо відео.
+  const el = document.createElement('div');
+  el.className = 'intro';
+  el.innerHTML = `
+    <video class="intro-video" src="${VIDEO_URL}" muted playsinline preload="auto"></video>
+    <div class="intro-start">
+      <div class="intro-title">ПОТУЖНА РАДА <span>3D</span></div>
+      <button class="intro-play">▶ ПОЧАТИ</button>
+    </div>
+    <div class="intro-logo">ПОТУЖНА РАДА <span>3D</span></div>
+    <div class="intro-skip">Esc — пропустити</div>`;
+  document.body.appendChild(el);
+  document.getElementById('boot')?.remove();
+
   const ok = await fetch(VIDEO_URL, { method: 'HEAD' }).then((r) => r.ok && (r.headers.get('content-type') ?? '').includes('video')).catch(() => false);
-  if (!ok) return;
+  if (!ok) {
+    el.remove();
+    return;
+  }
 
   return new Promise((resolve) => {
-    const el = document.createElement('div');
-    el.className = 'intro';
-    el.innerHTML = `
-      <video class="intro-video" src="${VIDEO_URL}" muted playsinline preload="auto"></video>
-      <div class="intro-start">
-        <div class="intro-title">ПОТУЖНА РАДА <span>3D</span></div>
-        <button class="intro-play">▶ ПОЧАТИ</button>
-      </div>
-      <div class="intro-logo">ПОТУЖНА РАДА <span>3D</span></div>
-      <div class="intro-skip">Esc — пропустити</div>`;
-    document.body.appendChild(el);
     const video = el.querySelector('video')!;
     const startBox = el.querySelector<HTMLElement>('.intro-start')!;
     video.addEventListener('loadedmetadata', () => (video.currentTime = VIDEO_START), { once: true });
