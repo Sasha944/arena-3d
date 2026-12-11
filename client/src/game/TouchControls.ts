@@ -18,6 +18,7 @@ export class TouchControls {
   private lookIds = new Map<number, { x: number; y: number }>();
   onPause: () => void = () => {};
   onAnyTouch: () => void = () => {};
+  private gyroOn = true;
 
   constructor(parent: HTMLElement, private input: Input) {
     this.el.className = 'touch-ui';
@@ -27,7 +28,8 @@ export class TouchControls {
       <div class="t-stick"><div class="t-knob"></div></div>
       <button class="t-btn t-fire">🎯</button>
       <button class="t-btn t-jump">⤒</button>
-      <button class="t-btn t-pause">❚❚</button>`;
+      <button class="t-btn t-pause">❚❚</button>
+      <button class="t-btn t-gyro">📱</button>`;
     parent.appendChild(this.el);
     this.stick = this.el.querySelector('.t-stick')!;
     this.knob = this.el.querySelector('.t-knob')!;
@@ -94,6 +96,17 @@ export class TouchControls {
     fire.addEventListener('pointerup', () => (fp = null));
     fire.addEventListener('pointercancel', () => (fp = null));
 
+    // Гіроскоп: вкл/викл (вибір запам'ятовуємо).
+    const gyroBtn = this.el.querySelector<HTMLElement>('.t-gyro')!;
+    this.gyroOn = localStorage.getItem('gyro') !== 'off';
+    gyroBtn.classList.toggle('off', !this.gyroOn);
+    gyroBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.setGyro(!this.gyroOn);
+      if (this.gyroOn) void this.enableGyro();
+    });
+    window.addEventListener('devicemotion', (e) => this.onMotion(e));
+
     this.el.addEventListener('contextmenu', (e) => e.preventDefault());
     this.show(false);
   }
@@ -108,6 +121,57 @@ export class TouchControls {
       this.lookIds.clear();
       this.stick.classList.remove('on');
     }
+  }
+
+  /**
+   * Дозвіл на гіроскоп. На iOS його треба просити прямо в жесті користувача (дотик «Грати»),
+   * і лише через HTTPS. На Android дозвіл не потрібен.
+   */
+  async enableGyro() {
+    if (!this.gyroOn) return;
+    const DM = (window as unknown as { DeviceMotionEvent?: { requestPermission?: () => Promise<string> } }).DeviceMotionEvent;
+    if (DM?.requestPermission) {
+      try {
+        if ((await DM.requestPermission()) !== 'granted') this.setGyro(false, false);
+      } catch {
+        this.setGyro(false, false); // відмовили або не в жесті — лишаємо керування пальцем
+      }
+    }
+  }
+
+  private setGyro(on: boolean, remember = true) {
+    this.gyroOn = on;
+    if (remember) localStorage.setItem('gyro', on ? 'on' : 'off');
+    this.el.querySelector('.t-gyro')?.classList.toggle('off', !on);
+  }
+
+  private lastMotion = 0;
+  private onMotion(e: DeviceMotionEvent) {
+    const r = e.rotationRate;
+    const now = performance.now();
+    const dt = Math.min((now - this.lastMotion) / 1000, 0.05);
+    this.lastMotion = now;
+    if (!this.gyroOn || this.el.style.display === 'none' || !r || r.alpha === null || r.beta === null || r.gamma === null) return;
+    // Швидкість обертання, °/с → рад/с. Мертва зона прибирає дрейф, коли телефон тримають нерухомо.
+    const toRad = Math.PI / 180;
+    const dz = (v: number) => (Math.abs(v) < 2 ? 0 : v) * toRad;
+    const bx = dz(r.beta); // навколо осі X пристрою
+    const gy = dz(r.gamma); // навколо осі Y пристрою
+    // Осі пристрою прив'язані до портретної орієнтації — переводимо в «екранні» для горизонталі.
+    const angle = (screen.orientation?.angle ?? (window as unknown as { orientation?: number }).orientation ?? 0) as number;
+    let yawRate: number, upRate: number;
+    if (angle === 90) {
+      yawRate = bx;
+      upRate = -gy;
+    } else if (angle === 270 || angle === -90) {
+      yawRate = -bx;
+      upRate = gy;
+    } else {
+      yawRate = gy;
+      upRate = bx;
+    }
+    const sens = 1.25;
+    this.input.addLookRad(yawRate * dt * sens, upRate * dt * sens);
   }
 
   private moveStick(x: number, y: number) {

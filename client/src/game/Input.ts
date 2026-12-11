@@ -74,6 +74,12 @@ export class Input {
     return this.keys.has('Space') || this.touchJump;
   }
 
+  /** Огляд гіроскопом: поворот вліво (+) і вгору (+), у радіанах. */
+  addLookRad(yaw: number, up: number) {
+    this.dYaw += yaw;
+    this.dPitch += up;
+  }
+
   /** Огляд пальцем: зсув у пікселях екрана. */
   addLook(dx: number, dy: number) {
     const k = 0.0058;

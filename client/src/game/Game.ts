@@ -138,6 +138,7 @@ export class Game {
         this.playing = true;
         this.hud.showOverlay(false);
         touch.show(true);
+        void touch.enableGyro();
         // Повний екран і горизонтальна орієнтація — де браузер дозволяє (Android).
         void document.documentElement.requestFullscreen?.().catch(() => {});
         void (screen.orientation as unknown as { lock?: (o: string) => Promise<void> }).lock?.('landscape').catch(() => {});

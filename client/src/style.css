@@ -149,3 +149,6 @@ html, body, canvas { touch-action: none; -webkit-touch-callout: none; -webkit-ta
   .rotate-hint i { font-style: normal; font-size: 54px; animation: rot 1.6s ease-in-out infinite; }
 }
 @keyframes rot { 0%, 30% { transform: rotate(0); } 60%, 100% { transform: rotate(-90deg); } }
+
+.t-gyro { left: calc(62px + env(safe-area-inset-left)); top: 44px; width: 44px; height: 44px; font-size: 20px; border-radius: 12px; }
+.t-gyro.off { opacity: .45; filter: grayscale(1); }
