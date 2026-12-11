@@ -1,7 +1,17 @@
 import type { Input } from './Input';
 
-/** Телефон/планшет: основний ввід — палець. */
-export const IS_TOUCH = typeof window !== 'undefined' && (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window);
+/**
+ * Мобільна версія поки вимкнена (гра лише для комп'ютера, див. main.ts).
+ * Щоб увімкнути сенсорне керування назад — постав true.
+ */
+export const MOBILE_ENABLED = false;
+
+/** Телефон/планшет: основний (і єдиний) ввід — палець. Ноутбук із сенсорним екраном і мишею сюди не входить. */
+export const IS_MOBILE =
+  typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches && !window.matchMedia('(any-pointer: fine)').matches;
+
+/** Чи вмикати сенсорне керування. */
+export const IS_TOUCH = MOBILE_ENABLED && IS_MOBILE;
 
 /**
  * Сенсорне керування:
