@@ -46,6 +46,8 @@ export interface CharDef {
   canFly?: boolean;
   /** Фрази над головою після вбивства. */
   taunts: string[];
+  /** Озвучені фрази після вбивства (файли в client/public). Якщо є — замість табличок-фраз. Відсутні файли пропускаються. */
+  voiceKill?: string[];
 }
 
 export const WEAPONS: Record<WeaponKind, WeaponDef> = {
@@ -68,7 +70,9 @@ export const WEAPONS: Record<WeaponKind, WeaponDef> = {
 };
 
 export const CHARACTERS: CharDef[] = [
-  { id: 'sanych', name: 'Санич', tagline: 'Потужноліт з бочки. Фламіндічі напоготові.', weapon: 'flamingo', speed: 0.92, color: '#ff7eb6', canFly: true, taunts: ['ПОТУЖНО!', 'Фламіндіч не мажe!', 'Наступний!', 'Злітаємо!'] },
+  { id: 'sanych', name: 'Санич', tagline: 'Потужноліт з бочки. Фламіндічі напоготові.', weapon: 'flamingo', speed: 0.92, color: '#ff7eb6', canFly: true, taunts: ['ПОТУЖНО!', 'Фламіндіч не мажe!', 'Наступний!', 'Злітаємо!'],
+    // Поки одна фраза. Нові — додавай файлами voice/sanych-kill-N.m4a у цей список.
+    voiceKill: ['voice/sanych-kill-1.m4a'] },
   { id: 'lysyi', name: 'Володар Жовтків', tagline: 'Яйця по 17 ₴. Дрібні — тому по два.', weapon: 'egg', speed: 1.1, color: '#ffd54a', taunts: ['По 17 гривень!', 'Свіженькі!', 'Ще є два!'] },
   { id: 'kopach', name: 'Копач', tagline: 'Каска, окуляри, лопата. Дипломатія скінчилась.', weapon: 'shovel', speed: 1.02, color: '#9bd35a', taunts: ['Закопав!', 'Копаємо далі!', 'Дипломатія!'] },
   { id: 'dykyi', name: 'Пінгвінатор', tagline: 'Усміхається. Кидає пінгвінів. Не обіймає.', weapon: 'penguin', speed: 0.88, color: '#5b8cff', taunts: ['Ха-ха-ха!', 'Пінгвін прилетів!', 'Обійми пінгвіна!'] },

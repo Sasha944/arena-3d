@@ -81,6 +81,9 @@ export class GltfCharacter implements CharacterView {
   private flinch = 0;
   private flinchDir = 1;
   private dead = false;
+  /** Зелена калюжа, на яку розтікається Санич після смерті. */
+  private puddle: THREE.Mesh | null = null;
+  groundY = 0;
   private deathT = 0;
   private squash = 0;
   private t = 0;
@@ -103,7 +106,18 @@ export class GltfCharacter implements CharacterView {
     this.tilt.add(this.inner);
     this.root.add(this.tilt);
 
-    if (this.cfg.vehicle) this.fixVehicleWeights(this.cfg.vehicle);
+    if (this.cfg.vehicle) {
+      this.fixVehicleWeights(this.cfg.vehicle);
+      this.puddle = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({ map: puddleTexture(), transparent: true, depthWrite: false, toneMapped: false }),
+      );
+      this.puddle.rotation.x = -Math.PI / 2;
+      this.puddle.position.y = 0.025;
+      this.puddle.renderOrder = 2;
+      this.puddle.visible = false;
+      this.root.add(this.puddle);
+    }
 
     // Нормалізуємо: зріст 1.8 м, низ на y=0, центр по XZ.
     const box = new THREE.Box3().setFromObject(this.model);
@@ -273,11 +287,8 @@ export class GltfCharacter implements CharacterView {
       const t = Math.min(this.deathT / 0.55, 1);
       const fall = easeOutBounce(t);
       if (this.cfg.vehicle) {
-        // Бочка перекидається на бік, пілот безвольно звисає.
-        this.tilt.rotation.set(0, 0, fall * (Math.PI / 2) * this.flinchDir);
-        this.pose('head', 0.6 * fall, 0, 0.5 * fall * this.flinchDir);
-        this.pose('armR', -1.2 * fall, 0, -0.6 * fall);
-        this.pose('armL', -1.0 * fall, 0, 0.6 * fall);
+        this.vehicleDeath(dt);
+        return;
       } else if (!this.actions.death) {
         this.tilt.rotation.x = fall * (Math.PI / 2);
       }
@@ -396,6 +407,38 @@ export class GltfCharacter implements CharacterView {
   jump() {
     this.squash = -0.3;
   }
+  /**
+   * Смерть Санича (≈1.3 с): 0–0.6 с — тремтить, крутиться й стискається до нуля;
+   * 0.55–1.3 с — на землі розтікається зелена калюжа (з пружинкою) і ледь «дихає».
+   */
+  private vehicleDeath(dt: number) {
+    const t = this.deathT;
+    const k = Math.min(t / 0.6, 1);
+    const s = Math.max(0, 1 - k * k * (1.6 - 0.6 * k)); // повільно, потім різко в нуль
+    const shake = (1 - k) * 0.06;
+    this.tilt.scale.set(s * (1 + Math.sin(t * 40) * 0.08), s * (1 - Math.sin(t * 40) * 0.06), s);
+    this.tilt.rotation.set(Math.sin(t * 31) * shake * 3, k * k * Math.PI * 3 * this.flinchDir, Math.cos(t * 27) * shake * 3);
+    this.tilt.position.x = Math.sin(t * 53) * shake;
+    this.tilt.visible = s > 0.002;
+    this.pose('armR', -1.3 * k, 0, -0.8 * k);
+    this.pose('armL', -1.3 * k, 0, 0.8 * k);
+    this.pose('head', -0.4 * k, 0, 0);
+    if (this.puddle) {
+      const p = Math.max(0, (t - 0.55) / 0.75);
+      if (p > 0) {
+        this.puddle.visible = true;
+        const grow = p >= 1 ? 1 : 1 - Math.pow(2, -9 * p) * Math.cos(p * 11); // пружинка
+        const breathe = 1 + Math.sin(t * 3) * 0.02 * Math.min(1, p);
+        const r = 1.7 * grow * breathe;
+        this.puddle.scale.set(r, r * 0.86, 1);
+        this.puddle.rotation.z = this.flinchDir * 0.6;
+        this.puddle.position.y = this.groundY - this.root.position.y + 0.025;
+        (this.puddle.material as THREE.MeshBasicMaterial).opacity = Math.min(1, p * 3);
+      }
+    }
+    void dt;
+  }
+
   land(strength: number) {
     this.squash = Math.min(1, strength / 14);
   }
@@ -418,6 +461,9 @@ export class GltfCharacter implements CharacterView {
     this.deathT = 0;
     this.tilt.rotation.set(0, 0, 0);
     this.tilt.position.set(0, 0, 0);
+    this.tilt.scale.set(1, 1, 1);
+    this.tilt.visible = true;
+    if (this.puddle) this.puddle.visible = false;
     for (const k of Object.keys(this.ctl)) this.pose(k, 0);
     this.mixer.stopAllAction();
     this.current = null;
@@ -441,4 +487,65 @@ function easeOutBounce(x: number) {
   if (x < 2 / d1) return n1 * (x -= 1.5 / d1) * x + 0.75;
   if (x < 2.5 / d1) return n1 * (x -= 2.25 / d1) * x + 0.9375;
   return n1 * (x -= 2.625 / d1) * x + 0.984375;
+}
+
+/** Зелена «слизова» калюжа: нерівний край, темніший обідок, відблиски й бульбашки. */
+function puddleTexture() {
+  const N = 256;
+  const c = document.createElement('canvas');
+  c.width = c.height = N;
+  const g = c.getContext('2d')!;
+  const blob = (r: number, wob: number, seed: number) => {
+    g.beginPath();
+    for (let i = 0; i <= 64; i++) {
+      const a = (i / 64) * Math.PI * 2;
+      const rr = r * (1 + Math.sin(a * 3 + seed) * wob + Math.sin(a * 5 + seed * 2) * wob * 0.6 + Math.sin(a * 9 + seed) * wob * 0.25);
+      const x = N / 2 + Math.cos(a) * rr;
+      const y = N / 2 + Math.sin(a) * rr;
+      if (i) g.lineTo(x, y);
+      else g.moveTo(x, y);
+    }
+    g.closePath();
+  };
+  // Бризки довкола.
+  g.fillStyle = '#2f9e1c';
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const d = 92 + Math.random() * 28;
+    g.beginPath();
+    g.arc(N / 2 + Math.cos(a) * d, N / 2 + Math.sin(a) * d, 3 + Math.random() * 6, 0, Math.PI * 2);
+    g.fill();
+  }
+  blob(96, 0.12, 1.3);
+  g.fillStyle = '#2a8f18';
+  g.fill();
+  blob(84, 0.1, 1.3);
+  const grd = g.createRadialGradient(N / 2 - 20, N / 2 - 20, 10, N / 2, N / 2, 96);
+  grd.addColorStop(0, '#b6ff5c');
+  grd.addColorStop(0.55, '#5fe02c');
+  grd.addColorStop(1, '#36b81e');
+  g.fillStyle = grd;
+  g.fill();
+  // Відблиски.
+  g.fillStyle = 'rgba(255,255,255,0.55)';
+  g.beginPath();
+  g.ellipse(N / 2 - 34, N / 2 - 30, 22, 9, -0.6, 0, Math.PI * 2);
+  g.fill();
+  g.beginPath();
+  g.ellipse(N / 2 + 30, N / 2 + 26, 9, 4, -0.6, 0, Math.PI * 2);
+  g.fill();
+  // Бульбашки.
+  for (let i = 0; i < 7; i++) {
+    const x = N / 2 + (Math.random() - 0.5) * 110;
+    const y = N / 2 + (Math.random() - 0.5) * 110;
+    const r = 3 + Math.random() * 5;
+    g.strokeStyle = 'rgba(220,255,180,0.8)';
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.arc(x, y, r, 0, Math.PI * 2);
+    g.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }

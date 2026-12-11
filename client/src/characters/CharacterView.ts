@@ -25,6 +25,8 @@ export interface CharacterView {
   shoot(): void;
   hit(): void;
   die(): void;
+  /** Висота землі під персонажем (світова) — щоб калюжа/тінь лягали на підлогу, навіть якщо він у повітрі. */
+  groundY?: number;
   respawn(): void;
   jump(): void;
   land(strength: number): void;

@@ -65,6 +65,9 @@ interface Actor {
   flameAcc: number;
 }
 
+/** Пауза між вбивством і фразою вбивці, с. */
+const VOICE_DELAY = 0.9;
+
 interface LiveProjectile {
   p: Projectile;
   owner: Actor;
@@ -134,6 +137,7 @@ export class Game {
     }
     const play = () => {
       this.sfx.unlock();
+      this.sfx.preloadVoices(CHARACTERS.flatMap((c) => c.voiceKill ?? []));
       if (touch) {
         this.playing = true;
         this.hud.showOverlay(false);
@@ -473,6 +477,14 @@ export class Game {
     }
   }
 
+  /** Стерео-позиція джерела відносно камери: −1 зліва … 1 справа. */
+  private panFor(p: Vec3) {
+    const cam = this.rig.camera;
+    const right = this.tmpC.set(1, 0, 0).applyQuaternion(cam.quaternion);
+    const to = this.tmpD.set(p.x - cam.position.x, p.y - cam.position.y, p.z - cam.position.z).normalize();
+    return THREE.MathUtils.clamp(to.dot(right) * 0.8, -0.8, 0.8);
+  }
+
   private volumeFor(p: Vec3) {
     const d = Math.hypot(p.x - this.player.s.pos.x, p.z - this.player.s.pos.z);
     return Math.max(0.15, 1 - d / 40);
@@ -603,8 +615,10 @@ export class Game {
     const killed = victim.s.hp <= 0;
     if (shooter === this.player && amount > 0) {
       this.hud.showHit(killed);
-      if (killed) this.sfx.kill();
-      else this.sfx.hit();
+      // Біп за вбивство — лише в героїв без озвучки (Санич замість нього говорить).
+      if (killed) {
+        if (!getChar(shooter.s.charId).voiceKill) this.sfx.kill();
+      } else this.sfx.hit();
     }
     if (victim === this.player) {
       this.hud.setHp(victim.s.hp);
@@ -688,8 +702,16 @@ export class Game {
     if (killer && killer !== victim) {
       killer.s.kills++;
       killer.view.celebrate?.();
-      const taunts = getChar(killer.s.charId).taunts;
-      this.effects.bubble(
+      const kc = getChar(killer.s.charId);
+      const taunts = kc.taunts;
+      // Озвучений герой каже фразу голосом (з паузою — щоб жертва встигла «здутися»); табличка — лише якщо озвучки немає.
+      const spoke = !!kc.voiceKill && this.sfx.hasVoice(kc.voiceKill);
+      if (spoke) {
+        const k = killer;
+        const lines = kc.voiceKill!;
+        this.later(VOICE_DELAY, () => this.sfx.voice(lines, k === this.player ? 1 : this.volumeFor(k.s.pos), k === this.player ? 0 : this.panFor(k.s.pos)));
+      }
+      if (!spoke) this.effects.bubble(
         new THREE.Vector3(killer.s.pos.x, killer.s.pos.y + (killer.view.visualHeight ?? PLAYER.height) + 0.5, killer.s.pos.z),
         taunts[(Math.random() * taunts.length) | 0]!,
         getChar(killer.s.charId).color,
@@ -698,12 +720,27 @@ export class Game {
       this.hud.setScore(this.score.red, this.score.blue);
       this.world.setVote(this.score.red, this.score.blue);
     }
-    victim.s.vel.x += dir.x * 4;
-    victim.s.vel.z += dir.z * 4;
-    victim.s.vel.y = 4;
+    const shrinker = !!getChar(victim.s.charId).canFly;
+    if (shrinker) {
+      // Санич не відлітає: стискається на місці до нуля й розтікається зеленою калюжею.
+      victim.s.vel.x = victim.s.vel.z = 0;
+      victim.s.vel.y = Math.min(victim.s.vel.y, 0);
+      const vol = victim === this.player ? 1 : this.volumeFor(victim.s.pos);
+      this.sfx.shrink(vol);
+      this.sfx.puddle(vol, 0.6);
+      const at = new THREE.Vector3(victim.s.pos.x, victim.s.pos.y, victim.s.pos.z);
+      this.later(0.6, () => {
+        const g = Math.max(this.groundUnder(at), 0);
+        this.effects.burst(this.tmpD.set(at.x, g + 0.1, at.z), this.tmpB.set(0, 1, 0), 22, [0x5cff3a, 0x2fbf1f, 0xb8ff6a], { speed: 4, spread: 1.4, size: 0.07, life: 0.6, gravity: 14 });
+      });
+    } else {
+      victim.s.vel.x += dir.x * 4;
+      victim.s.vel.z += dir.z * 4;
+      victim.s.vel.y = 4;
+    }
     victim.view.die();
     const chest = new THREE.Vector3(victim.s.pos.x, victim.s.pos.y + 1.1, victim.s.pos.z);
-    this.effects.burst(chest, new THREE.Vector3(dir.x, 0.6, dir.z), 36, [TEAM_HEX[victim.s.team], 0x222222, 0xffffff], { speed: 7, spread: 1.1, size: 0.11, life: 1.1, gravity: 20 });
+    if (!shrinker) this.effects.burst(chest, new THREE.Vector3(dir.x, 0.6, dir.z), 36, [TEAM_HEX[victim.s.team], 0x222222, 0xffffff], { speed: 7, spread: 1.1, size: 0.11, life: 1.1, gravity: 20 });
     this.hud.killfeed(killer?.s.name ?? 'Гравітація', killer?.s.team ?? victim.s.team, victim.s.name, victim.s.team);
     if (victim === this.player) {
       this.hud.setHp(0);
@@ -713,6 +750,22 @@ export class Game {
   }
 
   // ---------- Рендер ----------
+
+  /** Відкладена дія в ігровому часі (для коротких послідовностей ефектів). */
+  private timers: { t: number; fn: () => void }[] = [];
+  private later(t: number, fn: () => void) {
+    this.timers.push({ t, fn });
+  }
+  private tickTimers(dt: number) {
+    for (let i = this.timers.length - 1; i >= 0; i--) {
+      const tm = this.timers[i]!;
+      tm.t -= dt;
+      if (tm.t <= 0) {
+        this.timers.splice(i, 1);
+        tm.fn();
+      }
+    }
+  }
 
   private groundUnder(p: Vec3) {
     let g = -100;
@@ -750,6 +803,7 @@ export class Game {
       this.emitSmoke(a, dt);
 
       const g = this.groundUnder(a.render);
+      a.view.groundY = Math.max(g, 0);
       const h = a.render.y - g;
       const k = Math.max(0, 1 - h / 4);
       a.blob.position.set(a.render.x, g + 0.015, a.render.z);
@@ -791,6 +845,7 @@ export class Game {
     // Якщо камера все одно впритул до спини — ховаємо свого персонажа, щоб не затуляв екран.
     const headDist = this.rig.camera.position.distanceTo(this.tmpA.set(p.render.x, p.render.y + 1.5, p.render.z));
     p.view.root.visible = headDist > 1.1;
+    this.tickTimers(dt);
     this.effects.update(dt);
     this.hud.setHp(p.s.hp);
     const pw = WEAPONS[getChar(p.s.charId).weapon];
