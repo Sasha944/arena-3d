@@ -10,6 +10,12 @@ export class Sfx {
       return;
     }
     this.ctx = new AudioContext();
+    // iOS: «розблоковуємо» звук коротким беззвучним буфером прямо в жесті користувача.
+    const silent = this.ctx.createBufferSource();
+    silent.buffer = this.ctx.createBuffer(1, 1, 22050);
+    silent.connect(this.ctx.destination);
+    silent.start(0);
+    void this.ctx.resume();
     this.master = this.ctx.createGain();
     this.master.gain.value = 0.35;
     this.master.connect(this.ctx.destination);

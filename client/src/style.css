@@ -89,4 +89,63 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 .intro.intro-titled .intro-logo { opacity: 1; transform: scale(1); }
 
 /* Сніжинки на «об'єктиві» (карта Майдан). */
-.lens-snow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+.lens-snow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
+
+/* ── Телефон: сенсорне керування ─────────────────────── */
+html, body, canvas { touch-action: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+.touch-ui { position: fixed; inset: 0; z-index: 5; pointer-events: none; }
+.touch-ui .t-zone { position: absolute; top: 0; bottom: 0; pointer-events: auto; touch-action: none; }
+.touch-ui .t-left { left: 0; width: 45%; }
+.touch-ui .t-right { right: 0; width: 55%; }
+.t-stick { position: absolute; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%; display: none;
+  background: rgba(255,255,255,.12); border: 2px solid rgba(255,255,255,.35); pointer-events: none; }
+.t-stick.on { display: block; }
+.t-knob { position: absolute; left: 50%; top: 50%; width: 54px; height: 54px; margin: -27px 0 0 -27px; border-radius: 50%;
+  background: rgba(255,255,255,.55); box-shadow: 0 2px 10px rgba(0,0,0,.4); }
+.t-btn { position: absolute; pointer-events: auto; touch-action: none; border-radius: 50%; border: 2px solid rgba(255,255,255,.5);
+  background: rgba(20,24,40,.45); color: #fff; font: 800 26px system-ui, sans-serif; display: flex; align-items: center; justify-content: center;
+  -webkit-user-select: none; user-select: none; }
+.t-btn.down { background: rgba(255,213,74,.55); transform: scale(.94); }
+.t-fire { right: calc(28px + env(safe-area-inset-right)); bottom: 70px; width: 92px; height: 92px; font-size: 34px; border-color: rgba(255,120,100,.8); }
+.t-jump { right: calc(136px + env(safe-area-inset-right)); bottom: 40px; width: 66px; height: 66px; }
+.t-pause { left: calc(10px + env(safe-area-inset-left)); top: 44px; width: 44px; height: 44px; font-size: 14px; border-radius: 12px; }
+.is-touch .stats { display: none; }
+.is-touch .overlay table { display: none; }
+.is-touch .crosshair { transform: scale(1.2); }
+
+/* ── Вузькі й низькі екрани (телефони) ───────────────── */
+@media (max-height: 520px), (max-width: 700px) {
+  .overlay { align-items: flex-start; overflow-y: auto; padding: 10px; }
+  .overlay .card { padding: 14px 16px; max-width: 100%; margin: auto; }
+  .overlay h1 { font-size: 22px; margin-bottom: 2px; }
+  .overlay p { margin-bottom: 6px; font-size: 13px; }
+  .overlay .play { padding: 10px 20px; font-size: 16px; margin-bottom: 8px; }
+  .chars { gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+  .char { width: 84px; padding: 4px 3px 6px; border-radius: 10px; }
+  .char img { width: 52px; height: 52px; }
+  .char b { font-size: 11px; line-height: 1.1; }
+  .char span { display: none; }
+  .score { top: 6px; font-size: 15px; }
+  .score div { padding: 3px 8px; }
+  .score .red, .score .blue { min-width: 64px; }
+  .score .mid { font-size: 10px; }
+  .stats { top: 6px; left: 8px; font-size: 10px; }
+  .killfeed { top: 40px; right: 8px; font-size: 11px; }
+  .hp { left: calc(14px + env(safe-area-inset-left)); bottom: 12px; width: 150px; }
+  .hp .num { font-size: 24px; }
+  .hp .bar { height: 7px; }
+  .hp .ghost { margin-top: -7px; }
+  .weapon { right: 14px; top: 44px; bottom: auto; width: 150px; }
+  .weapon .wname { font-size: 11px; margin-bottom: 3px; }
+  .dead { font-size: 28px; }
+  .intro-start { gap: 22px; }
+  .intro-play { font-size: 22px; padding: 14px 40px; }
+}
+/* Вертикальний телефон: просимо повернути. */
+.rotate-hint { display: none; }
+@media (orientation: portrait) and (pointer: coarse) {
+  .rotate-hint { display: flex; position: fixed; inset: 0; z-index: 900; align-items: center; justify-content: center; flex-direction: column; gap: 14px;
+    background: rgba(7,10,24,.92); color: #ffd54a; font: 800 20px system-ui, sans-serif; text-align: center; padding: 24px; }
+  .rotate-hint i { font-style: normal; font-size: 54px; animation: rot 1.6s ease-in-out infinite; }
+}
+@keyframes rot { 0%, 30% { transform: rotate(0); } 60%, 100% { transform: rotate(-90deg); } }

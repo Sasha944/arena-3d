@@ -9,6 +9,9 @@ export class Input {
   private dYaw = 0;
   private dPitch = 0;
   onLockChange: (locked: boolean) => void = () => {};
+  /** Сенсорне керування: джойстик (x — вправо, y — вниз, −1..1) і кнопка стрибка. */
+  touchMove = { x: 0, y: 0 };
+  touchJump = false;
 
   constructor(private canvas: HTMLCanvasElement) {
     window.addEventListener('keydown', (e) => {
@@ -62,13 +65,20 @@ export class Input {
   }
 
   get forward() {
-    return this.axis(['KeyS', 'ArrowDown'], ['KeyW', 'ArrowUp']);
+    return clamp(this.axis(['KeyS', 'ArrowDown'], ['KeyW', 'ArrowUp']) - this.touchMove.y, -1, 1);
   }
   get right() {
-    return this.axis(['KeyA', 'ArrowLeft'], ['KeyD', 'ArrowRight']);
+    return clamp(this.axis(['KeyA', 'ArrowLeft'], ['KeyD', 'ArrowRight']) + this.touchMove.x, -1, 1);
   }
   get jump() {
-    return this.keys.has('Space');
+    return this.keys.has('Space') || this.touchJump;
+  }
+
+  /** Огляд пальцем: зсув у пікселях екрана. */
+  addLook(dx: number, dy: number) {
+    const k = 0.0058;
+    this.dYaw -= dx * k;
+    this.dPitch -= dy * k;
   }
 
   applyLook(yaw: number, pitch: number) {

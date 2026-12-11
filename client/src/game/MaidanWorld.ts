@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { BUILDINGS, DRIFTS, KIOSKS, MONUMENT, POSTS, XMAS_TREE, type MapData } from '@arena/shared';
 import { boxGeometryWorldUV, canvasTexture, type WorldHandle } from './World';
+import { IS_TOUCH } from './TouchControls';
 
 /**
  * «Майдан» — зимова нічна мультяшна площа як у заставці:
@@ -559,7 +560,7 @@ export function buildMaidan(scene: THREE.Scene, map: MapData, host: HTMLElement)
   scene.add(treeLight, monLight, centerLight);
 
   // ── Сніг ───────────────────────────────────────────
-  const snow = new SnowField(scene, 3500, 70, 34, 0.11, 1.1);
+  const snow = new SnowField(scene, IS_TOUCH ? 1400 : 3500, 70, 34, 0.11, 1.1);
   const nearSnow = new SnowField(scene, 260, 9, 7, 0.05, 0.75);
   const lens = new LensSnow(host);
 

@@ -40,6 +40,7 @@ import { Hud } from './Hud';
 import { Input } from './Input';
 import { blobTexture, buildWorld, type WorldHandle } from './World';
 import { buildMaidan } from './MaidanWorld';
+import { IS_TOUCH, TouchControls } from './TouchControls';
 
 const TEAM_HEX: Record<Team, number> = { red: 0xe04848, blue: 0x4a7ff0 };
 /** Боти б'ють слабше, ніж гравець. */
@@ -103,7 +104,7 @@ export class Game {
 
   constructor(root: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_TOUCH ? 1.25 : 1.75));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     root.appendChild(this.renderer.domElement);
     this.rig = new CameraRig(window.innerWidth / window.innerHeight);
@@ -116,15 +117,39 @@ export class Game {
       this.rig.camera.aspect = window.innerWidth / window.innerHeight;
       this.rig.camera.updateProjectionMatrix();
     });
+    // Телефон: замість захоплення миші — сенсорні кнопки, пауза — окремою кнопкою.
+    const touch = IS_TOUCH ? new TouchControls(root, this.input) : null;
+    if (touch) {
+      document.body.classList.add('is-touch');
+      const playBtn = root.querySelector('.overlay .play');
+      if (playBtn) playBtn.textContent = 'Торкнись, щоб грати';
+      const fuelLbl = root.querySelector('.weapon .fuel span');
+      if (fuelLbl) fuelLbl.textContent = 'ПОЛІТ · тримай ⤒';
+      touch.onAnyTouch = () => this.sfx.unlock();
+      touch.onPause = () => {
+        this.playing = false;
+        touch.show(false);
+        this.hud.showOverlay(true);
+      };
+    }
     const play = () => {
       this.sfx.unlock();
+      if (touch) {
+        this.playing = true;
+        this.hud.showOverlay(false);
+        touch.show(true);
+        // Повний екран і горизонтальна орієнтація — де браузер дозволяє (Android).
+        void document.documentElement.requestFullscreen?.().catch(() => {});
+        void (screen.orientation as unknown as { lock?: (o: string) => Promise<void> }).lock?.('landscape').catch(() => {});
+        return;
+      }
       void this.input.lock();
     };
     this.hud.onPlayClick(play);
     this.hud.setupCharSelect(this.selected, (id) => this.selectChar(id));
     this.hud.setupCharSelect(this.opponent, (id) => this.selectOpponent(id), 'opp');
     this.renderer.domElement.addEventListener('click', () => {
-      if (!this.input.locked) play();
+      if (!touch && !this.input.locked) play();
     });
     this.input.onLockChange = (locked) => {
       this.playing = locked;

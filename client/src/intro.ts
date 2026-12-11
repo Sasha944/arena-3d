@@ -32,6 +32,7 @@ export async function showIntro(): Promise<void> {
     <div class="intro-skip">Esc — пропустити</div>`;
   document.body.appendChild(el);
   document.getElementById('boot')?.remove();
+  if (window.matchMedia('(pointer: coarse)').matches) el.querySelector('.intro-skip')!.textContent = 'Пропустити ⏭';
 
   const ok = await fetch(VIDEO_URL, { method: 'HEAD' }).then((r) => r.ok && (r.headers.get('content-type') ?? '').includes('video')).catch(() => false);
   if (!ok) {
@@ -83,6 +84,11 @@ export async function showIntro(): Promise<void> {
       startBox.classList.add('hidden');
       video.currentTime = VIDEO_START;
       const ctx = new AudioContext(); // створюємо одразу в обробнику кліку — інакше браузер не дасть звуку
+      void ctx.resume();
+      const unlock = ctx.createBufferSource(); // iOS: беззвучний буфер у жесті «розблоковує» звук
+      unlock.buffer = ctx.createBuffer(1, 1, 22050);
+      unlock.connect(ctx.destination);
+      unlock.start(0);
       const [buf, lineBuf] = await Promise.all([musicLoad, lineLoad]);
       const line = lineBuf ? await ctx.decodeAudioData(lineBuf).catch(() => null) : null;
       const decoded = buf ? await ctx.decodeAudioData(buf).catch(() => null) : null;
