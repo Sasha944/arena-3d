@@ -1,0 +1,92 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #0e1116; }
+body { font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: #fff; user-select: none; }
+#app { position: fixed; inset: 0; }
+canvas { display: block; width: 100%; height: 100%; outline: none; }
+
+.hud { position: fixed; inset: 0; pointer-events: none; }
+.hud .shadow { text-shadow: 0 1px 2px rgba(0,0,0,.7); }
+
+.crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
+.crosshair i { position: absolute; background: #fff; box-shadow: 0 0 2px rgba(0,0,0,.9); }
+.crosshair .dot { width: 3px; height: 3px; left: -1.5px; top: -1.5px; border-radius: 50%; }
+.crosshair .l, .crosshair .r { width: 9px; height: 2px; top: -1px; }
+.crosshair .t, .crosshair .b { width: 2px; height: 9px; left: -1px; }
+.hitmarker { position: absolute; left: 50%; top: 50%; width: 26px; height: 26px; margin: -13px 0 0 -13px; opacity: 0; transition: opacity .12s; }
+.hitmarker::before, .hitmarker::after { content: ''; position: absolute; left: 12px; top: 0; width: 2px; height: 26px; background: linear-gradient(#fff 0 35%, transparent 35% 65%, #fff 65%); }
+.hitmarker::before { transform: rotate(45deg); }
+.hitmarker::after { transform: rotate(-45deg); }
+.hitmarker.kill::before, .hitmarker.kill::after { background: linear-gradient(#ff3b3b 0 35%, transparent 35% 65%, #ff3b3b 65%); }
+
+.score { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 2px; font-weight: 800; font-size: 22px; }
+.score div { padding: 6px 16px; min-width: 70px; text-align: center; }
+.score .red { background: rgba(220,50,50,.85); border-radius: 8px 0 0 8px; }
+.score .blue { background: rgba(50,110,230,.85); border-radius: 0 8px 8px 0; }
+.score .mid { background: rgba(0,0,0,.55); font-size: 13px; font-weight: 600; display: flex; align-items: center; min-width: 0; }
+
+.stats { position: absolute; top: 14px; left: 16px; font-size: 13px; line-height: 1.5; opacity: .85; font-variant-numeric: tabular-nums; }
+.killfeed { position: absolute; top: 14px; right: 16px; display: flex; flex-direction: column; gap: 4px; align-items: flex-end; font-size: 14px; font-weight: 600; }
+.killfeed div { background: rgba(0,0,0,.5); padding: 4px 10px; border-radius: 6px; animation: kf 4s forwards; }
+.killfeed .red { color: #ff7070; } .killfeed .blue { color: #7aa8ff; }
+@keyframes kf { 0% { transform: translateX(20px); opacity: 0; } 5%, 85% { transform: none; opacity: 1; } 100% { opacity: 0; } }
+
+.hp { position: absolute; left: 24px; bottom: 24px; width: 260px; }
+.hp .num { font-size: 40px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.hp .bar { height: 10px; background: rgba(0,0,0,.5); border-radius: 5px; overflow: hidden; }
+.hp .fill { height: 100%; background: linear-gradient(90deg,#ff5d5d,#ffb35d); transition: width .15s; }
+.hp .ghost { height: 100%; background: rgba(255,255,255,.6); margin-top: -10px; transition: width .6s .25s; }
+
+.vignette { position: absolute; inset: 0; background: radial-gradient(ellipse at center, transparent 45%, rgba(200,0,0,.55)); opacity: 0; transition: opacity .35s; }
+.dead { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; background: rgba(40,0,0,.35); font-size: 42px; font-weight: 900; letter-spacing: .05em; }
+.dead small { font-size: 18px; font-weight: 600; margin-top: 8px; opacity: .85; }
+
+.overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(8,10,14,.72); pointer-events: auto; }
+.overlay .play { cursor: pointer; }
+.overlay .card { text-align: center; max-width: 640px; padding: 28px 32px; background: rgba(20,24,32,.92); border-radius: 16px; border: 1px solid rgba(255,255,255,.08); }
+.overlay h1 { font-size: 34px; margin-bottom: 6px; }
+.overlay p { opacity: .8; margin-bottom: 16px; }
+.overlay .play { display: inline-block; padding: 12px 26px; background: #e84545; border-radius: 10px; font-weight: 800; font-size: 18px; margin-bottom: 18px; }
+.overlay table { margin: 0 auto; font-size: 14px; border-spacing: 10px 4px; text-align: left; }
+.overlay kbd { background: #2c3340; padding: 2px 7px; border-radius: 5px; font-family: inherit; font-weight: 700; }
+
+.chars { display: flex; gap: 10px; justify-content: center; margin-bottom: 18px; }
+.char { width: 130px; padding: 8px 6px 10px; border-radius: 12px; border: 2px solid transparent; background: #232a36; color: #fff; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; font: inherit; }
+.char:hover { background: #2c3442; }
+.char.sel { border-color: var(--c); background: #2c3442; box-shadow: 0 0 18px -4px var(--c); }
+.char img { width: 96px; height: 96px; object-fit: contain; }
+.char b { font-size: 14px; }
+.char span { font-size: 11px; opacity: .7; }
+.weapon { position: absolute; right: 24px; bottom: 24px; width: 220px; text-align: right; }
+.weapon .wname { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
+.weapon .wbar { height: 6px; background: rgba(0,0,0,.5); border-radius: 3px; overflow: hidden; }
+.weapon .wfill { height: 100%; width: 100%; background: #ffd54a; }
+.score .red, .score .blue { min-width: 110px; }
+
+.weapon .fuel { margin-bottom: 10px; font-size: 11px; font-weight: 700; letter-spacing: .04em; opacity: .9; }
+.weapon .fuel .wbar { margin-top: 4px; height: 5px; }
+.weapon .ffill { height: 100%; width: 100%; background: #5fd3ff; }
+
+/* ── Заставка ───────────────────────────────────────── */
+.intro { position: fixed; inset: 0; z-index: 1000; background: #000; display: flex; align-items: center; justify-content: center; transition: opacity 0.6s; }
+.intro.intro-out { opacity: 0; pointer-events: none; }
+.intro-video { width: 100%; height: 100%; object-fit: cover; }
+.intro-start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 36px;
+  background: radial-gradient(circle at 50% 45%, #1d2b5c 0%, #070a18 75%); transition: opacity 0.4s; }
+.intro-start.hidden { opacity: 0; pointer-events: none; }
+.intro-title { font: 900 clamp(40px, 8vw, 96px)/1 system-ui, sans-serif; letter-spacing: 0.04em; color: #ffd54a;
+  text-shadow: 0 0 30px rgba(255, 190, 60, 0.55), 0 6px 0 #8a5a00; }
+.intro-title span { color: #6fb2ff; text-shadow: 0 0 30px rgba(80, 150, 255, 0.6), 0 6px 0 #1b3f86; }
+.intro-play { font: 800 28px system-ui, sans-serif; padding: 18px 54px; border-radius: 999px; border: 3px solid #ffd54a; cursor: pointer;
+  color: #1a1200; background: linear-gradient(#ffe27a, #f2b400); box-shadow: 0 0 40px rgba(255, 200, 60, 0.45); transition: transform 0.15s; }
+.intro-play:hover { transform: scale(1.06); }
+.intro-skip { position: absolute; right: 24px; bottom: 20px; padding: 8px 14px; border-radius: 8px; cursor: pointer;
+  font: 600 15px system-ui, sans-serif; color: rgba(255, 255, 255, 0.85); background: rgba(0, 0, 0, 0.45); }
+.intro-logo { position: absolute; left: 0; right: 0; top: 42%; text-align: center; opacity: 0; transform: scale(1.6); pointer-events: none;
+  transition: opacity 0.35s, transform 0.5s cubic-bezier(0.2, 1.6, 0.4, 1);
+  font: 900 clamp(40px, 8vw, 104px)/1 system-ui, sans-serif; letter-spacing: 0.04em; color: #ffd54a;
+  text-shadow: 0 0 30px rgba(255, 190, 60, 0.7), 0 6px 0 #8a5a00, 0 10px 30px rgba(0, 0, 0, 0.6); }
+.intro-logo span { color: #6fb2ff; text-shadow: 0 0 30px rgba(80, 150, 255, 0.7), 0 6px 0 #1b3f86; }
+.intro.intro-titled .intro-logo { opacity: 1; transform: scale(1); }
+
+/* Сніжинки на «об'єктиві» (карта Майдан). */
+.lens-snow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
