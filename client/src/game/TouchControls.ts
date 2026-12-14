@@ -7,8 +7,20 @@ import type { Input } from './Input';
 export const MOBILE_ENABLED = false;
 
 /** Телефон/планшет: основний (і єдиний) ввід — палець. Ноутбук із сенсорним екраном і мишею сюди не входить. */
-export const IS_MOBILE =
-  typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches && !window.matchMedia('(any-pointer: fine)').matches;
+export const IS_MOBILE = typeof window !== 'undefined' && detectMobile();
+
+function detectMobile() {
+  const ua = navigator.userAgent;
+  // Телефони й планшети за типом пристрою (Samsung зі стилусом каже «є точний вказівник», тож лише мишею не визначиш).
+  if (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle|Opera Mini|IEMobile/i.test(ua)) return true;
+  // iPad / телефон у режимі «версія для ПК» видає себе за Mac — але має сенсорний екран.
+  if (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) return true;
+  // Client Hints (Chrome): прямо каже, чи це мобільний.
+  const uad = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData;
+  if (uad?.mobile) return true;
+  // Решта: лише палець, без миші.
+  return window.matchMedia('(pointer: coarse)').matches && !window.matchMedia('(any-pointer: fine)').matches;
+}
 
 /** Чи вмикати сенсорне керування. */
 export const IS_TOUCH = MOBILE_ENABLED && IS_MOBILE;
