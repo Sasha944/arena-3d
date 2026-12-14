@@ -184,7 +184,35 @@ export class Game {
     {
       const gl = this.renderer.getContext();
       const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-      console.info('[gpu]', safe ? '(safe)' : '', dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+      const name = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+      console.info('[gpu]', safe ? '(safe)' : '', name);
+      // Діагностика: відкрий гру з ?gpu у посиланні — і зроби скрін цього блоку.
+      if (new URLSearchParams(location.search).has('gpu')) {
+        const box = document.createElement('pre');
+        box.className = 'gpu-diag';
+        const errs: string[] = [];
+        const oe = console.error.bind(console);
+        console.error = (...a: unknown[]) => {
+          errs.push(a.map(String).join(' ').slice(0, 300));
+          oe(...a);
+        };
+        window.addEventListener('error', (e) => errs.push(String(e.message)));
+        const show = () => {
+          box.textContent = [
+            `GPU: ${name}`,
+            `WebGL2: ${this.renderer.capabilities.isWebGL2} · безпечний режим: ${safe ? 'так' : 'ні'}`,
+            `Точки: ${gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)} · текстури: ${gl.getParameter(gl.MAX_TEXTURE_SIZE)} · DPR: ${devicePixelRatio}`,
+            `Контекст втрачено: ${gl.isContextLost()} · білих перевірок: ${this.whiteHits}`,
+            `Браузер: ${navigator.userAgent}`,
+            errs.length ? `Помилки:\n${errs.slice(-6).join('\n')}` : 'Помилок нема',
+          ].join('\n');
+        };
+        show();
+        setInterval(show, 1000);
+        document.body.appendChild(box);
+        // Кнопка «скинути безпечний режим» для перевірок.
+        if (safe) box.addEventListener('dblclick', () => { localStorage.removeItem(GPU_SAFE_KEY); location.reload(); });
+      }
     }
     // Площини відсікання — для смерті «попелом».
     this.renderer.localClippingEnabled = true;
@@ -253,7 +281,7 @@ export class Game {
 
   async start() {
     // Зала Ради лишилась (buildWorld) — карту перемикає ARENA у shared/src/maps.ts.
-    this.world = ARENA.id === 'maidan' ? buildMaidan(this.scene, ARENA, this.renderer.domElement.parentElement ?? document.body) : buildWorld(this.scene, ARENA);
+    this.world = ARENA.id === 'maidan' ? buildMaidan(this.scene, ARENA, this.renderer.domElement.parentElement ?? document.body, { noSnow: this.gpuSafe }) : buildWorld(this.scene, ARENA);
 
     // .glb для кожного персонажа: models/<id>.glb → models/character.glb → блокова модель.
     await Promise.all(

@@ -21,13 +21,47 @@ if (IS_MOBILE && !MOBILE_ENABLED) {
   // Після тихого перезапуску в безпечному режимі графіки — заставку вдруге не показуємо.
   if (sessionStorage.getItem('skipIntro')) sessionStorage.removeItem('skipIntro');
   else void showIntro();
-  const game = new Game(root);
-  game.start().catch((err) => {
-    console.error(err);
-    root.textContent = 'Не вдалося запустити гру: ' + String(err);
-  });
-
-  if (import.meta.env.DEV) {
-    (window as unknown as { __game: Game }).__game = game;
+  // Тільки в розробці: ?nogl — імітація браузера без WebGL.
+  if (import.meta.env.DEV && new URLSearchParams(location.search).has('nogl')) {
+    const orig = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, t: string, ...a: unknown[]) {
+      return /webgl/.test(t) ? null : (orig as (...x: unknown[]) => unknown).call(this, t, ...a);
+    } as typeof orig;
   }
+  try {
+    const game = new Game(root);
+    game.start().catch((err) => bootFailed(err));
+    if (import.meta.env.DEV) {
+      (window as unknown as { __game: Game }).__game = game;
+    }
+  } catch (err) {
+    bootFailed(err);
+  }
+}
+
+/** Гра не стартувала — показуємо причину на екрані, а не сірий фон. */
+function bootFailed(err: unknown) {
+  console.error(err);
+  const probe = document.createElement('canvas');
+  const gl2 = !!probe.getContext('webgl2');
+  const gl1 = gl2 || !!probe.getContext('webgl');
+  const noGl = !gl1;
+  document.querySelector('.menu')?.remove();
+  const el = document.createElement('div');
+  el.className = 'overlay boot-fail';
+  el.innerHTML = `<div class="card"><div class="pause-left">
+    <small class="pause-kicker">Не вдалося запустити</small>
+    <h1>${noGl ? 'Немає 3D' : 'Помилка'}</h1>
+    <p class="tut-text">${
+      noGl
+        ? 'Браузер не дає грі 3D-графіку (WebGL). Найчастіше — вимкнене «графічне прискорення» в налаштуваннях браузера або браузер заблокував його після збою. Перезапусти браузер; якщо не допоможе — увімкни прискорення.'
+        : 'Гра впала на старті. Онови сторінку; якщо повторюється — скинь скрін цього екрана.'
+    }</p>
+    <div class="pause-btns"><button class="btn btn-primary">Оновити <i>→</i></button></div>
+  </div>
+  <pre class="boot-err">WebGL2: ${gl2} · WebGL: ${gl1}
+${String((err as Error)?.stack ?? err).slice(0, 600)}
+${navigator.userAgent}</pre></div>`;
+  el.querySelector('button')!.addEventListener('click', () => location.reload());
+  document.body.appendChild(el);
 }

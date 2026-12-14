@@ -155,7 +155,7 @@ const dotTex = canvasTexture(32, 32, (g, s) => {
 
 const lam = (o: THREE.MeshLambertMaterialParameters) => new THREE.MeshLambertMaterial(o);
 
-export function buildMaidan(scene: THREE.Scene, map: MapData, host: HTMLElement): WorldHandle {
+export function buildMaidan(scene: THREE.Scene, map: MapData, host: HTMLElement, opts: { noSnow?: boolean } = {}): WorldHandle {
   const group = new THREE.Group();
   const snowMat = lam({ color: 0xf2f6ff, emissive: 0x1c2440 });
   const marble = lam({ color: 0xf1ede4, emissive: 0x1a1d2a });
@@ -560,18 +560,19 @@ export function buildMaidan(scene: THREE.Scene, map: MapData, host: HTMLElement)
   scene.add(treeLight, monLight, centerLight);
 
   // ── Сніг ───────────────────────────────────────────
-  const snow = new SnowField(scene, IS_TOUCH ? 1400 : 3500, 70, 34, 0.11, 1.1);
-  const nearSnow = new SnowField(scene, 260, 9, 7, 0.05, 0.75);
-  const lens = new LensSnow(host);
+  // Безпечний режим графіки — без снігу зовсім.
+  const snow = opts.noSnow ? null : new SnowField(scene, IS_TOUCH ? 1400 : 3500, 70, 34, 0.11, 1.1);
+  const nearSnow = opts.noSnow ? null : new SnowField(scene, 260, 9, 7, 0.05, 0.75);
+  const lens = opts.noSnow ? null : new LensSnow(host);
 
   let t = 0;
   return {
     setVote: drawBoard,
     update(dt, camera) {
       t += dt;
-      snow.update(dt, camera.position, t);
-      nearSnow.update(dt, camera.position, t);
-      lens.update(dt);
+      snow?.update(dt, camera.position, t);
+      nearSnow?.update(dt, camera.position, t);
+      lens?.update(dt);
       // Вогники ялинки мерехтять, зірка «дихає».
       starGlow.material.opacity = 0.65 + Math.sin(t * 2.2) * 0.2;
       treeLight.intensity = 42 + Math.sin(t * 7) * 3 + Math.sin(t * 13.3) * 2;
@@ -680,6 +681,16 @@ class SnowField {
       g,
       new THREE.PointsMaterial({ map: flakeTex, size, transparent: true, depthWrite: false, opacity: 0.95, sizeAttenuation: true, fog: true }),
     );
+    // Сніжинка впритул до камери інакше роздувається на пів екрана (на Windows — до 1024 px).
+    // Ближчі за 0.35 м ховаємо, решту обмежуємо 48 px.
+    (this.pts.material as THREE.PointsMaterial).onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader.replace(
+        '#include <logdepthbuf_vertex>',
+        `gl_PointSize = min(gl_PointSize, 48.0);
+        if (-mvPosition.z < 0.35) { gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
+        #include <logdepthbuf_vertex>`,
+      );
+    };
     this.pts.frustumCulled = false;
     scene.add(this.pts);
   }

@@ -348,3 +348,6 @@ html, body, canvas { touch-action: none; -webkit-touch-callout: none; -webkit-ta
 .tut-goal.done { box-shadow: inset 0 0 0 1px #ffd54a; }
 .tut-goal.done b { color: #ffd54a; }
 .gpu-note { z-index: 2000; }
+.gpu-diag { position: fixed; left: 8px; bottom: 8px; z-index: 3000; max-width: 70vw; padding: 10px 12px; background: rgba(0,0,0,.85); color: #9f9; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; pointer-events: auto; }
+.boot-fail { z-index: 5000; display: flex; flex-direction: column; gap: 28px; }
+.boot-err { max-width: min(900px, 90vw); max-height: 30vh; overflow: auto; padding: 12px 14px; background: rgba(0,0,0,.6); color: rgba(255,255,255,.55); font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; user-select: text; }
