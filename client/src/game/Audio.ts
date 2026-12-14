@@ -67,19 +67,11 @@ export class Sfx {
     this.burst(0.12, 0.9 * volume, 1800, 0.6, pan);
     this.tone(180, 50, 0.12, 0.6 * volume, 'triangle');
   }
-  hit() {
-    this.tone(1400, 1100, 0.06, 0.25, 'square');
-  }
-  kill() {
-    this.tone(900, 900, 0.08, 0.25, 'square');
-    this.tone(1350, 1350, 0.12, 0.25, 'square', 0.08);
-  }
-  hurt() {
-    this.tone(220, 90, 0.18, 0.5, 'sawtooth');
-  }
-  jump() {
-    this.tone(260, 420, 0.08, 0.12, 'sine');
-  }
+  // Стандартні «пікалки» прибрані — справжні звуки додамо пізніше.
+  hit() {}
+  kill() {}
+  hurt() {}
+  jump() {}
   land(strength: number) {
     this.burst(0.08, Math.min(0.5, strength / 20), 300, 1);
   }
@@ -89,23 +81,19 @@ export class Sfx {
   }
   splat() {
     this.burst(0.12, 0.5, 900, 1.5);
-    this.tone(500, 160, 0.1, 0.2, 'sine');
   }
   clang() {
-    this.tone(1800, 1700, 0.25, 0.3, 'triangle');
-    this.tone(2700, 2600, 0.18, 0.15, 'sine');
+    this.burst(0.08, 0.3, 2500, 1.2);
   }
   throwWhoosh(volume = 1) {
     this.burst(0.16, 0.4 * volume, 700, 0.7);
   }
   rocket(volume = 1) {
     this.burst(0.25, 0.7 * volume, 500, 0.5);
-    this.tone(300, 900, 0.2, 0.2 * volume, 'sawtooth');
   }
   // ---------- Голос ----------
   private voices = new Map<string, AudioBuffer | null>();
   private voiceUntil = 0;
-  private lastVoice = '';
 
   /** Підвантажити фрази заздалегідь (файлів, яких немає, просто не буде у списку). */
   preloadVoices(urls: string[]) {
@@ -154,16 +142,14 @@ export class Sfx {
     return urls.some((u) => this.voices.get(u));
   }
 
-  /** Випадкова фраза зі списку (не та сама двічі поспіль, не поверх іншої). true — якщо заграла. */
+  /** Випадкова фраза зі списку (не поверх іншої). true — якщо заграла. */
   voice(urls: string[], volume = 1, pan = 0): boolean {
     if (!this.ctx || !this.master) return false;
     this.preloadVoices(urls);
     const ready = urls.filter((u) => this.voices.get(u));
     if (!ready.length) return false;
     if (this.ctx.currentTime < this.voiceUntil) return true; // ще договорює попередню
-    const pool = ready.length > 1 ? ready.filter((u) => u !== this.lastVoice) : ready;
-    const url = pool[(Math.random() * pool.length) | 0]!;
-    this.lastVoice = url;
+    const url = ready[(Math.random() * ready.length) | 0]!;
     const buf = this.voices.get(url)!;
     const s = this.ctx.createBufferSource();
     s.buffer = buf;
@@ -240,9 +226,19 @@ export class Sfx {
     }
   }
 
-  quack() {
-    this.tone(700, 500, 0.08, 0.2, 'square');
+  /** Удар ногою по яйцю: глухий «бум» і свист. */
+  kick(volume = 1) {
+    this.tone(180, 55, 0.12, 0.5 * volume, 'sine');
+    this.burst(0.06, 0.4 * volume, 900, 1.2);
+    this.throwWhoosh(volume * 0.8);
   }
+
+  /** Тріск шкаралупи й сердитий писк пташки. */
+  chirp(volume = 1) {
+    this.burst(0.05, 0.35 * volume, 4200, 1.5);
+  }
+
+  quack() {}
   impact() {
     this.burst(0.05, 0.2, 3500, 2);
   }

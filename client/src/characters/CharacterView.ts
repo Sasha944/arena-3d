@@ -22,7 +22,22 @@ export interface CharacterView {
   readonly visualHeight?: number;
   readonly root: THREE.Object3D;
   update(dt: number, a: AnimInput): void;
-  shoot(): void;
+  /** kick — кидок «з ноги» (якщо персонаж уміє). */
+  shoot(kick?: boolean): void;
+  /** Лінія розсипання на попіл під час смерті (світові координати) або null. */
+  /** Заряджає удар ногою: нога замахнута назад, тремтить (k 0…1); null — відпустити. */
+  holdKick?(k: number | null): void;
+  ashLine?(): { x: number; z: number; y0: number; y1: number } | null;
+  /** Скільки триває підкидання перед ударом ногою, с (нема — не вміє). */
+  readonly kickWindup?: number;
+  /** Від відпускання зарядженого удару до вильоту, с. */
+  readonly kickStrike?: number;
+  /** Де зараз стопа, що б'є (світові координати). */
+  getKickPoint?(out: THREE.Vector3): THREE.Vector3;
+  /** Рука, що підкидає яйце (світові координати). */
+  getTossHand?(out: THREE.Vector3): THREE.Vector3;
+  /** Замах перед кидком, с: снаряд вилітає після нього (0/нема — одразу). */
+  readonly windup?: number;
   hit(): void;
   die(): void;
   /** Висота землі під персонажем (світова) — щоб калюжа/тінь лягали на підлогу, навіть якщо він у повітрі. */

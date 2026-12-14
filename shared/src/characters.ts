@@ -1,3 +1,4 @@
+import { DAMAGE } from './damage';
 /**
  * Персонажі й «скіли» — ті самі, що в «Потужній Битві», перенесені в 3D.
  * Кожен персонаж має свою зброю-снаряд.
@@ -38,6 +39,8 @@ export interface CharDef {
   id: CharId;
   name: string;
   tagline: string;
+  /** Підпис у меню вибору (замість назви зброї). */
+  subtitle?: string;
   weapon: WeaponKind;
   /** Множник швидкості руху. */
   speed: number;
@@ -53,27 +56,27 @@ export interface CharDef {
 export const WEAPONS: Record<WeaponKind, WeaponDef> = {
   flamingo: {
     kind: 'flamingo', name: 'Ракета «Фламіндіч»', speed: 14, gravity: 1, count: 1, spread: 0, cooldown: 0.85,
-    damage: 20, blast: 2.8, blastDamage: 42, knock: 7, bounce: false, fuse: 0, radius: 0.15, spin: 0,
+    damage: DAMAGE.flamingo.hit, blast: 2.8, blastDamage: DAMAGE.flamingo.blast, knock: 7, bounce: false, fuse: 0, radius: 0.15, spin: 0,
   },
   egg: {
-    kind: 'egg', name: 'Два яйця по 17 ₴', speed: 17, gravity: 7, count: 2, spread: 2.2, cooldown: 0.42,
-    damage: 13, blast: 0, blastDamage: 0, knock: 2.5, bounce: false, fuse: 0, radius: 0.09, spin: 9,
+    kind: 'egg', name: 'Два яйця по 17 ₴', speed: 27, gravity: 2.5, count: 1, spread: 0, cooldown: 0.42,
+    damage: DAMAGE.egg.hit, blast: 0, blastDamage: DAMAGE.egg.blast, knock: 2.5, bounce: false, fuse: 0, radius: 0.13, spin: 9,
   },
   shovel: {
     kind: 'shovel', name: 'Підкидна лопата', speed: 15, gravity: 6.5, count: 1, spread: 0, cooldown: 0.7,
-    damage: 28, blast: 0.9, blastDamage: 10, knock: 11, bounce: false, fuse: 0, radius: 0.2, spin: 14,
+    damage: DAMAGE.shovel.hit, blast: 0.9, blastDamage: DAMAGE.shovel.blast, knock: 11, bounce: false, fuse: 0, radius: 0.2, spin: 14,
   },
   penguin: {
     kind: 'penguin', name: 'Пінгвін-граната', speed: 12, gravity: 10, count: 1, spread: 0, cooldown: 1.15,
-    damage: 10, blast: 3.4, blastDamage: 55, knock: 7, bounce: true, fuse: 2.2, radius: 0.22, spin: 4,
+    damage: DAMAGE.penguin.hit, blast: 3.4, blastDamage: DAMAGE.penguin.blast, knock: 7, bounce: true, fuse: 2.2, radius: 0.22, spin: 4,
   },
 };
 
 export const CHARACTERS: CharDef[] = [
-  { id: 'sanych', name: 'Санич', tagline: 'Потужноліт з бочки. Фламіндічі напоготові.', weapon: 'flamingo', speed: 0.92, color: '#ff7eb6', canFly: true, taunts: ['ПОТУЖНО!', 'Фламіндіч не мажe!', 'Наступний!', 'Злітаємо!'],
-    // Поки одна фраза. Нові — додавай файлами voice/sanych-kill-N.m4a у цей список.
-    voiceKill: ['voice/sanych-kill-1.m4a'] },
-  { id: 'lysyi', name: 'Володар Жовтків', tagline: 'Яйця по 17 ₴. Дрібні — тому по два.', weapon: 'egg', speed: 1.1, color: '#ffd54a', taunts: ['По 17 гривень!', 'Свіженькі!', 'Ще є два!'] },
+  { id: 'sanych', name: 'Воздухан', tagline: 'Потужноліт з бочки. Фламіндічі напоготові.', weapon: 'flamingo', speed: 0.92, color: '#ff7eb6', canFly: true, taunts: ['ПОТУЖНО!', 'Фламіндіч не мажe!', 'Наступний!', 'Злітаємо!'],
+    // Фрази після вбивства (обирається випадково). Нові — додавай файлами voice/sanych-kill-N.m4a у цей список.
+    voiceKill: ['voice/sanych-kill-1.m4a', 'voice/sanych-kill-2.m4a'] },
+  { id: 'lysyi', name: 'Чорний маг', subtitle: 'Той шо яйця краде', tagline: 'Яйця по 17 ₴. Затисни мишку — удар з ноги з вихором.', weapon: 'egg', speed: 2, color: '#ffd54a', taunts: ['По 17 гривень!', 'Свіженькі!', 'Ще є два!'] },
   { id: 'kopach', name: 'Копач', tagline: 'Каска, окуляри, лопата. Дипломатія скінчилась.', weapon: 'shovel', speed: 1.02, color: '#9bd35a', taunts: ['Закопав!', 'Копаємо далі!', 'Дипломатія!'] },
   { id: 'dykyi', name: 'Пінгвінатор', tagline: 'Усміхається. Кидає пінгвінів. Не обіймає.', weapon: 'penguin', speed: 0.88, color: '#5b8cff', taunts: ['Ха-ха-ха!', 'Пінгвін прилетів!', 'Обійми пінгвіна!'] },
 ];

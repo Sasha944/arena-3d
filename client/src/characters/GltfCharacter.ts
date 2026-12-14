@@ -26,8 +26,23 @@ interface ModelCfg {
     /** Чи належить вершина (у вихідних координатах моделі) транспорту. */
     isVehicle: (p: THREE.Vector3) => boolean;
   };
+  /**
+   * Ширяє над землею (чарівник у плащі): ніг не анімуємо, тримаємо сталу висоту,
+   * нахиляємось у бік руху — уперед помітно, назад і вбік менше.
+   */
+  hover?: { height: number };
+  /** Чорна тінь-привид, що постійно клубочиться довкола (кількість клубів). */
+  aura?: number;
+  /** Смерть — розсипається чорним попелом зверху вниз (тривалість, с). */
+  ash?: number;
+  /** Тривалість анімації кидка, с (снаряд вилітає на THROW_RELEASE від неї). */
+  throwDur?: number;
+  /** Кидок з ноги: тривалість анімації, с (вильот на KICK_RELEASE). */
+  kickDur?: number;
+  /** Розтягнути модель ушир (1 — як є). */
+  width?: number;
   /** Процедурна анімація кістками (коли в моделі немає кліпів). */
-  bones?: { head: string; chest: string; spine: string; armR: string; foreR: string; armL: string; hand: string };
+  bones?: { head: string; chest: string; spine: string; armR: string; foreR: string; armL: string; hand: string; foreL?: string; neck?: string; handL?: string; thighR?: string; shinR?: string; footR?: string };
 }
 
 const MODEL_CFG: Partial<Record<CharId, ModelCfg>> = {
@@ -42,6 +57,32 @@ const MODEL_CFG: Partial<Record<CharId, ModelCfg>> = {
     },
     bones: { head: 'Head', chest: 'Spine02', spine: 'Spine01', armR: 'R_Upperarm', foreR: 'R_Forearm', armL: 'L_Upperarm', hand: 'R_Hand' },
   },
+  lysyi: {
+    facing: Math.PI / 2, // модель Tripo дивиться в +X
+    height: 2.55, // +30% у висоту
+    width: 1.1, // +10% ушир
+    glow: 0.35,
+    hover: { height: 0.32 },
+    ash: 0.9,
+    aura: 18,
+    throwDur: 0.62,
+    kickDur: 1.12, // на 40% повільніше, щоб було видно удар
+    bones: {
+      head: 'mixamorigHead',
+      neck: 'mixamorigNeck',
+      foreL: 'mixamorigLeftForeArm',
+      handL: 'mixamorigLeftHand',
+      thighR: 'mixamorigRightUpLeg',
+      shinR: 'mixamorigRightLeg',
+      footR: 'mixamorigRightFoot',
+      chest: 'mixamorigSpine2',
+      spine: 'mixamorigSpine1',
+      armR: 'mixamorigRightArm',
+      foreR: 'mixamorigRightForeArm',
+      armL: 'mixamorigLeftArm',
+      hand: 'mixamorigRightHand',
+    },
+  },
 };
 
 interface BoneCtl {
@@ -50,11 +91,76 @@ interface BoneCtl {
   /** Світова орієнтація батька в просторі персонажа (у bind-позі). */
   parentQ: THREE.Quaternion;
   parentQInv: THREE.Quaternion;
+  /** Наступна кістка ланцюжка (для напрямку). */
+  child?: THREE.Object3D;
 }
 
 const AX = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
 const qa = new THREE.Quaternion();
 const qb = new THREE.Quaternion();
+const va = new THREE.Vector3();
+const vb = new THREE.Vector3();
+const vc = new THREE.Vector3();
+const qr = new THREE.Quaternion();
+const qp = new THREE.Quaternion();
+const qw = new THREE.Quaternion();
+const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z).normalize();
+
+/**
+ * Кидок привида (час 0…1): замах угору-назад → різко вперед і прямо → рука донизу → спокій.
+ * dir — напрям плеча→лікоть, fore — лікоть→кисть (простір персонажа: X вправо, Y вгору, −Z уперед).
+ */
+const THROW_KEYS = [
+  { t: 0, dir: V(0.3, -0.95, -0.1), fore: V(0.15, -0.9, -0.4), twist: 0, bend: 0 },
+  // Замах: лікоть угорі, кисть з яйцем далеко за головою.
+  { t: 0.32, dir: V(0.55, 0.65, 0.55), fore: V(0.1, 0.25, 1), twist: -0.95, bend: -0.3 },
+  // Вильот: рука випрямлена вперед-угору — яйце зривається з кисті.
+  { t: 0.42, dir: V(0.2, 0.45, -1), fore: V(0.05, 0.35, -1), twist: 0.45, bend: 0.25 },
+  // Дотягує: рука проходить через тіло донизу-ліворуч.
+  { t: 0.62, dir: V(-0.45, -0.35, -0.85), fore: V(-0.6, -0.55, -0.55), twist: 0.85, bend: 0.5 },
+  { t: 1, dir: V(0.3, -0.95, -0.1), fore: V(0.15, -0.9, -0.4), twist: 0, bend: 0 },
+]
+const smooth = (x: number) => x * x * (3 - 2 * x);
+const ASH_BLACK = new THREE.Color(0x0a0909);
+
+/** Частка кидка, де рука вже попереду й відпускає яйце. */
+const THROW_RELEASE = 0.42;
+
+/** Тіло під час кидка: нахил (+ — назад), підйом, м. Замах — відкидається й підстрибує, ривок — кидається вперед. */
+const THROW_BODY = [
+  { t: 0, lean: 0, rise: 0 },
+  { t: 0.32, lean: 0.38, rise: 0.2 },
+  { t: 0.46, lean: -0.5, rise: -0.05 },
+  { t: 0.66, lean: -0.42, rise: -0.08 },
+  { t: 1, lean: 0, rise: 0 },
+];
+
+/**
+ * Кидок з ноги (0…1): ліва рука підкидає яйце → права нога замахується назад →
+ * удар уперед (вильот на KICK_RELEASE) → нога повертається.
+ */
+const KICK_RELEASE = 0.6;
+/** Поза «нога замахнута назад» — тут тримаємо, поки заряджаємо. */
+export const KICK_HOLD = 0.45;
+/** Від пози заряду до удару, частка анімації. */
+export const KICK_STRIKE = KICK_RELEASE - KICK_HOLD;
+const KICK_KEYS = [
+  { t: 0, thigh: V(0, -1, 0), shin: V(0, -1, 0), armL: V(-0.42, -0.86, -0.15), armR: V(0.32, -0.92, -0.12), lean: 0, rise: 0 },
+  { t: 0.22, thigh: V(0, -1, 0.05), shin: V(0, -1, 0.1), armL: V(-0.2, 0.9, -0.4), armR: V(0.6, -0.6, 0), lean: -0.05, rise: 0.05 },
+  { t: 0.45, thigh: V(0, -0.8, 0.6), shin: V(0, -0.35, 0.95), armL: V(-0.95, 0.2, -0.15), armR: V(0.95, 0.2, 0.1), lean: 0.12, rise: 0.12 },
+  { t: 0.6, thigh: V(0, 0.3, -1), shin: V(0, 0.5, -1), armL: V(-0.8, 0.45, 0.4), armR: V(0.8, 0.45, 0.4), lean: 0.42, rise: 0.2 },
+  { t: 0.75, thigh: V(0, 0.15, -1), shin: V(0, 0.2, -1), armL: V(-0.8, 0.2, 0.3), armR: V(0.8, 0.2, 0.3), lean: 0.3, rise: 0.12 },
+  { t: 1, thigh: V(0, -1, 0), shin: V(0, -1, 0), armL: V(-0.42, -0.86, -0.15), armR: V(0.32, -0.92, -0.12), lean: 0, rise: 0 },
+];
+
+/** Знаходить пару ключів і плавну частку між ними. */
+function keyAt<T extends { t: number }>(keys: T[], t: number): [T, T, number] {
+  let i = 0;
+  while (i < keys.length - 2 && t > keys[i + 1]!.t) i++;
+  const a = keys[i]!;
+  const b = keys[i + 1]!;
+  return [a, b, smooth(THREE.MathUtils.clamp((t - a.t) / (b.t - a.t), 0, 1))];
+}
 
 /**
  * Персонаж із .glb. Якщо є кліпи — плавні crossFade між idle/walk/run/jump, shoot/hit поверх.
@@ -81,6 +187,24 @@ export class GltfCharacter implements CharacterView {
   private flinch = 0;
   private flinchDir = 1;
   private dead = false;
+  /** Плавні нахили ширяючого героя. */
+  /** Скільки секунд замаху перед вильотом снаряда (0 — одразу). */
+  readonly windup: number;
+  readonly kickWindup: number | undefined;
+  /** Від відпускання заряду до вильоту яйця, с. */
+  readonly kickStrike: number | undefined;
+  /** Фаза кидка з ноги (1 — не б'є). */
+  private kickT = 1;
+  /** Заряд удару ногою (null — не заряджає). */
+  private kickHold: number | null = null;
+  private ashTop = 0;
+  /** Клуби чорного диму-привида довкола. */
+  private aura: { spr: THREE.Sprite; mat: THREE.SpriteMaterial; ph: number; ang: number; spd: number; r: number }[] = [];
+  private auraK = 1;
+  private ashBase = 0;
+  private leanX = 0;
+  private leanZ = 0;
+  private glide = 0;
   /** Зелена калюжа, на яку розтікається Санич після смерті. */
   private puddle: THREE.Mesh | null = null;
   groundY = 0;
@@ -99,6 +223,9 @@ export class GltfCharacter implements CharacterView {
 
   constructor(gltf: GLTF, charId: CharId) {
     this.cfg = MODEL_CFG[charId] ?? { facing: Math.PI };
+    this.windup = this.cfg.throwDur ? this.cfg.throwDur * THROW_RELEASE : 0;
+    this.kickWindup = this.cfg.kickDur ? this.cfg.kickDur * KICK_RELEASE : undefined;
+    this.kickStrike = this.cfg.kickDur ? this.cfg.kickDur * KICK_STRIKE : undefined;
     this.visualHeight = this.cfg.height ?? PLAYER.height;
     this.model = cloneSkinned(gltf.scene);
     this.inner = new THREE.Group();
@@ -123,7 +250,8 @@ export class GltfCharacter implements CharacterView {
     const box = new THREE.Box3().setFromObject(this.model);
     const size = box.getSize(new THREE.Vector3());
     const scale = size.y > 0 ? (this.cfg.height ?? PLAYER.height) / size.y : 1;
-    this.model.scale.setScalar(scale);
+    const wid = this.cfg.width ?? 1;
+    this.model.scale.set(scale * wid, scale, scale * wid);
     const box2 = new THREE.Box3().setFromObject(this.model);
     const c = box2.getCenter(new THREE.Vector3());
     this.model.position.set(-c.x, -box2.min.y, -c.z);
@@ -163,6 +291,7 @@ export class GltfCharacter implements CharacterView {
     });
 
     if (this.cfg.bones) this.setupBones(this.cfg.bones);
+    if (this.cfg.aura) this.makeAura(this.cfg.aura);
 
     this.mixer = new THREE.AnimationMixer(this.model);
     const clips = findClips(gltf.animations);
@@ -235,7 +364,8 @@ export class GltfCharacter implements CharacterView {
       const bone = this.model.getObjectByName(name) as THREE.Bone | undefined;
       if (!bone || !bone.parent) continue;
       const parentQ = rootInv.clone().multiply(bone.parent.getWorldQuaternion(new THREE.Quaternion()));
-      this.ctl[key] = { bone, bindQ: bone.quaternion.clone(), parentQ, parentQInv: parentQ.clone().invert() };
+      const child = bone.children.find((o) => (o as THREE.Bone).isBone);
+      this.ctl[key] = { bone, bindQ: bone.quaternion.clone(), parentQ, parentQInv: parentQ.clone().invert(), child };
     }
   }
 
@@ -282,6 +412,7 @@ export class GltfCharacter implements CharacterView {
       else sm.emissive.setScalar(this.flash * 0.8);
     }
 
+    this.updateAura(dt);
     if (this.dead) {
       this.deathT += dt;
       const t = Math.min(this.deathT / 0.55, 1);
@@ -289,8 +420,26 @@ export class GltfCharacter implements CharacterView {
       if (this.cfg.vehicle) {
         this.vehicleDeath(dt);
         return;
+      } else if (this.cfg.ash) {
+        // Чорний маг: миттєво чорніє цілком і розвіюється дрібним попелом (Game сипле його з усього тіла).
+        const k = Math.min(this.deathT / this.cfg.ash, 1);
+        this.tilt.position.y += dt * 0.12;
+        const dark = Math.min(1, this.deathT / 0.12);
+        const fade = 1 - smooth(THREE.MathUtils.clamp((k - 0.1) / 0.75, 0, 1));
+        for (const m of this.materials as THREE.MeshStandardMaterial[]) {
+          if (!m.color) continue;
+          m.color.copy(m.userData.baseColor ?? m.color).lerp(ASH_BLACK, dark);
+          m.emissiveIntensity = 0;
+          m.transparent = true;
+          m.opacity = fade;
+          m.depthWrite = fade > 0.5;
+        }
+        if (k >= 1) this.tilt.visible = false;
+        return;
       } else if (!this.actions.death) {
         this.tilt.rotation.x = fall * (Math.PI / 2);
+        // Ширяючий падає з висоти на землю.
+        if (this.cfg.hover) this.tilt.position.set(0, this.cfg.hover.height * (1 - fall), 0);
       }
       if (this.deathT > 1.6) this.root.position.y -= Math.min(this.deathT - 1.6, 1) * 0.6;
       return;
@@ -308,7 +457,8 @@ export class GltfCharacter implements CharacterView {
     this.recoil = damp(this.recoil, 0, 12, dt);
     this.squash = damp(this.squash, 0, 10, dt);
     this.flinch = damp(this.flinch, 0, 9, dt);
-    this.throwT = Math.min(1, this.throwT + dt / 0.38);
+    this.throwT = Math.min(1, this.throwT + dt / (this.cfg.throwDur ?? 0.38));
+    if (this.cfg.kickDur) this.kickT = this.kickHold !== null ? KICK_HOLD : Math.min(1, this.kickT + dt / this.cfg.kickDur);
     this.air = damp(this.air, a.grounded ? 0 : 1, a.grounded ? 14 : 8, dt);
     const speedN = Math.min(a.speed / PLAYER.maxSpeed, 1);
     const len = Math.hypot(a.localForward, a.localRight) || 1;
@@ -333,12 +483,48 @@ export class GltfCharacter implements CharacterView {
       this.tilt.rotation.x = -fwd * (0.08 + this.fly * 0.12) + Math.sin(this.t * 9) * 0.02 * speedN + this.air * (0.3 - this.fly * 0.15) * rising + this.fly * 0.22 + this.recoil * 0.06;
       this.tilt.rotation.z = -side * (0.18 + this.fly * 0.2) + Math.sin(this.t * 4.5) * 0.03 * speedN + Math.sin(this.t * 14) * 0.08 * cel;
       this.tilt.rotation.y = Math.sin(this.t * 9) * 0.12 * cel;
+    } else if (this.cfg.hover) {
+      // Привид у плащі: тримає висоту, ледь гойдається, нахиляється в бік руху (вперед — сильніше).
+      const H = this.cfg.hover.height;
+      const wantX = fwd > 0 ? -fwd * 0.42 : -fwd * 0.18; // уперед −, назад +
+      const wantZ = -side * 0.2;
+      this.leanX = damp(this.leanX, wantX + this.flinch * 0.1, 5, dt);
+      this.leanZ = damp(this.leanZ, wantZ + this.flinch * this.flinchDir * 0.12, 5, dt);
+      this.glide += dt * (2.1 + speedN * 2.4);
+      const bob = Math.sin(this.glide) * (0.045 + speedN * 0.05) + Math.sin(this.t * 3.7) * 0.015;
+      // Нахил навколо стегон (~1 м), а не навколо ніг — так природніше.
+      const P = 1.0;
+      // Кидок / удар ногою: тіло відкидається, підстрибує, кидається вперед.
+      let bodyLean = 0;
+      let bodyRise = 0;
+      if (this.kickT < 1) {
+        const [k0, k1, f] = keyAt(KICK_KEYS, this.kickT);
+        bodyLean = THREE.MathUtils.lerp(k0.lean, k1.lean, f);
+        bodyRise = THREE.MathUtils.lerp(k0.rise, k1.rise, f);
+        if (this.kickHold !== null) {
+          // Заряджає: тремтить, що сильніше — то дужче, ще трохи відкидається назад.
+          const h = this.kickHold;
+          bodyLean += h * 0.12 + Math.sin(this.t * 47) * 0.02 * h;
+          bodyRise += Math.sin(this.t * 61) * 0.015 * h;
+        }
+      } else if (this.throwT < 1) {
+        const [k0, k1, f] = keyAt(THROW_BODY, this.throwT);
+        bodyLean = THREE.MathUtils.lerp(k0.lean, k1.lean, f);
+        bodyRise = THREE.MathUtils.lerp(k0.rise, k1.rise, f);
+      }
+      this.tilt.rotation.set(
+        this.leanX + bodyLean + Math.sin(this.t * 1.3) * 0.015 + Math.sin(this.glide * 2) * 0.03 * speedN,
+        Math.sin(this.t * 11) * 0.1 * cel + Math.sin(this.glide) * 0.07 * speedN,
+        this.leanZ + Math.sin(this.t * 1.7) * 0.02 + Math.sin(this.glide) * 0.04 * speedN,
+      );
+      this.tilt.position.set(P * Math.sin(this.leanZ), H + bob + bodyRise - this.squash * 0.1 + Math.abs(Math.sin(this.t * 11)) * 0.12 * cel, -P * Math.sin(this.leanX));
     } else {
       this.tilt.rotation.x = this.recoil * 0.06;
       this.tilt.position.y = -this.squash * 0.12;
     }
 
-    if (this.cfg.bones && !this.current) {
+    if (this.cfg.hover && this.cfg.bones && !this.current) this.ghostBones(a, dt, speedN, fwd, side, cel);
+    else if (this.cfg.bones && !this.current) {
       // Процедурні кістки: дихання, голова за прицілом, кидок правою рукою.
       const breathe = Math.sin(this.t * 2.2) * 0.035;
       const tt = this.throwT;
@@ -381,6 +567,117 @@ export class GltfCharacter implements CharacterView {
     }
   }
 
+  /**
+   * Привид у плащі: тулуб і голова гойдаються, руки «пливуть» за ним у русі,
+   * кидок — замах угору-назад, різко вперед і прямо, потім рука донизу.
+   */
+  getKickPoint(out: THREE.Vector3) {
+    const foot = this.ctl.footR?.bone;
+    if (!foot) return this.getMuzzle(out);
+    this.root.updateWorldMatrix(true, true);
+    return foot.getWorldPosition(out);
+  }
+  getTossHand(out: THREE.Vector3) {
+    const h = this.ctl.handL?.bone;
+    if (!h) return this.getMuzzle(out);
+    this.root.updateWorldMatrix(true, true);
+    return h.getWorldPosition(out);
+  }
+
+  /** Кидок з ноги: підкидає яйце лівою, замах ногою назад, удар уперед. */
+  private kickBones(a: AnimInput) {
+    const [k0, k1, f] = keyAt(KICK_KEYS, this.kickT);
+    const lerpDir = (x: THREE.Vector3, y: THREE.Vector3, out: THREE.Vector3) => out.copy(x).lerp(y, f).normalize();
+    const kickPhase = Math.sin(THREE.MathUtils.clamp((this.kickT - 0.4) / 0.45, 0, 1) * Math.PI);
+    this.pose('spine', -kickPhase * 0.25, 0, 0);
+    this.pose('chest', -kickPhase * 0.15, 0, 0);
+    // Голова стежить за яйцем: угору, коли підкидає, донизу — коли б'є.
+    const up = Math.sin(THREE.MathUtils.clamp(this.kickT / 0.5, 0, 1) * Math.PI);
+    this.pose('head', up * 0.6 - kickPhase * 0.5 + a.pitch * 0.3, 0, 0);
+    this.aimBone('armL', lerpDir(k0.armL, k1.armL, va));
+    this.aimBone('foreL', vb.copy(va).add(vc.set(0, 0.25, -0.2)).normalize());
+    this.aimBone('armR', lerpDir(k0.armR, k1.armR, va));
+    this.aimBone('foreR', vb.copy(va).add(vc.set(0, 0.25, -0.2)).normalize());
+    this.aimBone('thighR', lerpDir(k0.thigh, k1.thigh, va));
+    this.aimBone('shinR', lerpDir(k0.shin, k1.shin, vb));
+  }
+
+  private ghostBones(a: AnimInput, dt: number, speedN: number, fwd: number, side: number, cel: number) {
+    if (this.kickT < 1) {
+      this.kickBones(a);
+      return;
+    }
+    // Ноги в спокої (після удару повертаємо в bind-позу).
+    for (const k of ['thighR', 'shinR']) {
+      const c = this.ctl[k];
+      if (c) c.bone.quaternion.copy(c.bindQ);
+    }
+    const tt = this.throwT;
+    // Ключі кидка.
+    const [k0, k1, f] = keyAt(THROW_KEYS, tt);
+    const throwing = tt < 1;
+    const twist = THREE.MathUtils.lerp(k0.twist, k1.twist, f);
+    const bend = THREE.MathUtils.lerp(k0.bend, k1.bend, f);
+
+    // Рух: руки відносить назад (ніби вітер), у бік — навпаки руху.
+    const trail = Math.max(0, fwd) * 0.9;
+    const sway = Math.sin(this.glide) * (0.12 + speedN * 0.15);
+    const idleFloat = Math.sin(this.t * 1.6) * 0.08;
+
+    this.headYaw = damp(this.headYaw, Math.sin(this.t * 0.6) * 0.18 * (1 - speedN), 5, dt);
+    const fl = this.flinch * this.flinchDir;
+    this.pose('spine', Math.sin(this.t * 2) * 0.03 + bend * 0.6 + this.recoil * 0.05, twist * 0.45 + fl * 0.2 + sway * 0.2, -side * 0.08 + fl * 0.12);
+    this.pose('chest', a.pitch * 0.2 + bend * 0.5 + cel * 0.15, twist * 0.55, Math.sin(this.glide) * 0.05 * speedN);
+    // Голова дивиться вперед, хоч тіло й нахилене; трохи за прицілом.
+    this.pose('head', a.pitch * 0.4 - this.leanX * 0.8 - bend * 0.5 + cel * 0.35, this.headYaw - twist * 0.6 - fl * 0.3, Math.sin(this.t * 7) * 0.1 * cel);
+
+    // Права рука.
+    const rest = vc.set(0.32 + side * 0.15, -0.92, -0.12 + trail * 0.9 + idleFloat).normalize();
+    if (throwing) {
+      va.copy(k0.dir).lerp(k1.dir, f);
+      vb.copy(k0.fore).lerp(k1.fore, f);
+      // На вильоті рука дивиться туди, куди цілимось (вгору/вниз).
+      const aimW = Math.sin(Math.min(1, tt / 0.66) * Math.PI);
+      va.y += a.pitch * aimW * 0.8;
+      vb.y += a.pitch * aimW * 0.9;
+      // Наприкінці — плавно до пози спокою.
+      if (tt > 0.62) {
+        const r = smooth((tt - 0.62) / 0.38);
+        va.lerp(rest, r);
+        vb.lerp(rest, r);
+      }
+      this.aimBone('armR', va.normalize());
+      this.aimBone('foreR', vb.normalize());
+    } else {
+      this.aimBone('armR', rest);
+      this.aimBone('foreR', vb.copy(rest).add(va.set(-0.1, 0.25, -0.35 - speedN * 0.1)).normalize());
+    }
+    // Ліва рука: розставлена «чарівна» поза, пливе за рухом; на замаху — вперед для рівноваги.
+    const tw = throwing ? Math.sin(Math.min(1, tt / 0.62) * Math.PI) : 0;
+    va.set(-0.42 - side * 0.15 + tw * 0.2, -0.86 + tw * 0.4 - cel * 0.2, -0.15 + trail * 0.85 - idleFloat - tw * 0.7 + sway * 0.3).normalize();
+    this.aimBone('armL', va);
+    this.aimBone('foreL', vb.copy(va).add(vc.set(0.1, 0.3 + cel * 0.6, -0.45 + trail * 0.3)).normalize());
+  }
+
+  /** Повертає кістку (від bind-пози) так, щоб вона дивилась у напрямку `dir` (простір персонажа). */
+  private aimBone(key: string, dir: THREE.Vector3) {
+    const c = this.ctl[key];
+    if (!c || !c.child) return;
+    const bone = c.bone;
+    bone.quaternion.copy(c.bindQ);
+    bone.updateWorldMatrix(true, false);
+    c.child.updateWorldMatrix(false, false);
+    this.root.getWorldQuaternion(qr);
+    const from = bone.getWorldPosition(va.clone());
+    const cur = c.child.getWorldPosition(vb.clone()).sub(from).applyQuaternion(qp.copy(qr).invert()).normalize();
+    qa.setFromUnitVectors(cur, dir); // дельта в просторі персонажа
+    qw.copy(qr).multiply(qa).multiply(qp); // → світовий простір
+    bone.getWorldQuaternion(qb);
+    qb.premultiply(qw);
+    bone.parent!.getWorldQuaternion(qa);
+    bone.quaternion.copy(qa.invert().multiply(qb));
+  }
+
   celebrate() {
     this.celebT = 1.6;
   }
@@ -393,8 +690,20 @@ export class GltfCharacter implements CharacterView {
     this.tilt.updateWorldMatrix(true, false);
     return out.set(0, -1.1, 0.75).normalize().transformDirection(this.tilt.matrixWorld);
   }
-  shoot() {
+  holdKick(k: number | null) {
+    if (!this.cfg.kickDur) return;
+    this.kickHold = k;
+    if (k !== null) this.throwT = 1;
+  }
+  shoot(kick = false) {
     this.recoil = 1;
+    if (kick && this.cfg.kickDur) {
+      // Після заряду — одразу удар (без підкидання).
+      this.kickT = this.kickHold !== null ? KICK_HOLD : 0;
+      this.kickHold = null;
+      this.throwT = 1;
+      return;
+    }
     this.throwT = 0;
     this.overlay('shoot', 0.7);
   }
@@ -442,8 +751,52 @@ export class GltfCharacter implements CharacterView {
   land(strength: number) {
     this.squash = Math.min(1, strength / 14);
   }
+  /** Чорні напівпрозорі клуби, що кружляють довкола, здіймаються й тануть — тінь-привид. */
+  private makeAura(n: number) {
+    const tex = auraTexture();
+    for (let i = 0; i < n; i++) {
+      const mat = new THREE.SpriteMaterial({ map: tex, color: 0x000000, transparent: true, opacity: 0, depthWrite: false, fog: false });
+      const spr = new THREE.Sprite(mat);
+      spr.renderOrder = 2;
+      this.root.add(spr);
+      this.aura.push({ spr, mat, ph: i / n, ang: Math.random() * Math.PI * 2, spd: (0.5 + Math.random() * 0.6) * (i % 2 ? 1 : -1), r: 0.65 + Math.random() * 0.5 });
+    }
+  }
+  private updateAura(dt: number) {
+    if (!this.aura.length) return;
+    // Під час смерті тінь розсіюється разом із попелом.
+    this.auraK = damp(this.auraK, this.dead ? 0 : 1, this.dead ? 3 : 2, dt);
+    const H = this.visualHeight;
+    const base = this.tilt.position.y;
+    for (const c of this.aura) {
+      c.ph = (c.ph + dt * 0.28) % 1;
+      c.ang += dt * c.spd;
+      const p = c.ph;
+      const r = c.r * (0.8 + p * 0.7);
+      c.spr.position.set(Math.cos(c.ang) * r + this.tilt.position.x * (1 - p), base + p * H * 1.05, Math.sin(c.ang) * r + this.tilt.position.z * (1 - p));
+      const s = 0.55 + p * 0.95;
+      c.spr.scale.set(s, s * 1.6, 1);
+      c.mat.rotation += dt * c.spd * 0.6;
+      c.mat.opacity = Math.sin(p * Math.PI) * 0.6 * this.auraK;
+    }
+  }
+
+  /** Висота лінії розсипання (світова), поки персонаж обертається на попіл; інакше null. */
+  ashLine(): { x: number; z: number; y0: number; y1: number } | null {
+    if (!this.dead || !this.cfg.ash || !this.tilt.visible || this.deathT > this.cfg.ash * 0.8) return null;
+    const p = this.root.getWorldPosition(va);
+    return { x: p.x, z: p.z, y0: this.ashBase, y1: this.ashTop };
+  }
+
   die() {
     this.dead = true;
+    if (this.cfg.ash) {
+      this.root.updateWorldMatrix(true, true);
+      const b = new THREE.Box3().setFromObject(this.tilt, true);
+      this.ashTop = b.max.y;
+      this.ashBase = b.min.y;
+      for (const m of this.materials as THREE.MeshStandardMaterial[]) if (m.color) m.userData.baseColor ??= m.color.clone();
+    }
     this.deathT = 0;
     this.flash = 1;
     this.flinchDir = Math.random() < 0.5 ? -1 : 1;
@@ -456,6 +809,8 @@ export class GltfCharacter implements CharacterView {
   }
   respawn() {
     this.dead = false;
+    this.kickHold = null;
+    this.kickT = 1;
     this.celebT = 0;
     this.fly = 0;
     this.deathT = 0;
@@ -463,6 +818,15 @@ export class GltfCharacter implements CharacterView {
     this.tilt.position.set(0, 0, 0);
     this.tilt.scale.set(1, 1, 1);
     this.tilt.visible = true;
+    if (this.cfg.ash) {
+      for (const m of this.materials as THREE.MeshStandardMaterial[]) {
+        if (m.userData.baseColor) m.color.copy(m.userData.baseColor);
+        m.transparent = false;
+        m.opacity = 1;
+        m.depthWrite = true;
+        if (m.emissiveMap) m.emissiveIntensity = this.cfg.glow ?? 0;
+      }
+    }
     if (this.puddle) this.puddle.visible = false;
     for (const k of Object.keys(this.ctl)) this.pose(k, 0);
     this.mixer.stopAllAction();
@@ -471,6 +835,8 @@ export class GltfCharacter implements CharacterView {
   }
   getMuzzle(out: THREE.Vector3) {
     this.root.updateWorldMatrix(true, true);
+    // Ширяючий кидає з кисті — яйце вилітає рівно з руки.
+    if (this.hand && this.cfg.hover) return this.hand.getWorldPosition(out);
     if (this.hand) {
       this.hand.getWorldPosition(out);
       const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.root.quaternion);
@@ -548,4 +914,26 @@ function puddleTexture() {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+/** М'яка чорна пляма з рваними краями — клуб диму для тіні-привида. */
+let auraTex: THREE.CanvasTexture | null = null;
+function auraTexture() {
+  if (auraTex) return auraTex;
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const x = c.getContext('2d')!;
+  for (let i = 0; i < 7; i++) {
+    const cx = 64 + (Math.random() - 0.5) * 40;
+    const cy = 64 + (Math.random() - 0.5) * 40;
+    const r = 26 + Math.random() * 22;
+    const g = x.createRadialGradient(cx, cy, 0, cx, cy, r);
+    g.addColorStop(0, 'rgba(255,255,255,0.95)');
+    g.addColorStop(0.45, 'rgba(255,255,255,0.5)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g;
+    x.fillRect(0, 0, 128, 128);
+  }
+  auraTex = new THREE.CanvasTexture(c);
+  return auraTex;
 }

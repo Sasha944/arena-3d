@@ -12,6 +12,12 @@ export interface Projectile {
   /** Кут обертання (для візуалу). */
   spin: number;
   alive: boolean;
+  /** Множник урону (удар з ноги тощо); нема — 1. */
+  power?: number;
+  /** Множник розміру (заряджене яйце більше — і влучити ним легше). */
+  size?: number;
+  /** Свій вибух замість вибуху зброї (заряджений удар ногою). */
+  blast?: { radius: number; damage: number };
 }
 
 export interface ProjectileEvent {
@@ -65,7 +71,7 @@ export function stepProjectile(p: Projectile, dt: number, boxes: readonly WorldB
     p.pos.z += p.vel.z * h;
 
     for (let i = 0; i < targets.length; i++) {
-      if (inside(p.pos, targets[i]!, w.radius)) {
+      if (inside(p.pos, targets[i]!, w.radius * (p.size ?? 1))) {
         p.alive = false;
         return { type: 'impact', pos: { ...p.pos }, normal: { x: -p.vel.x / speed, y: -p.vel.y / speed, z: -p.vel.z / speed }, target: i };
       }

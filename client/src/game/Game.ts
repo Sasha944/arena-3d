@@ -24,14 +24,15 @@ import {
   type ProjectileEvent,
   type Team,
   type Vec3,
-  type WeaponDef,
-} from '@arena/shared';
+  type WeaponDef, DAMAGE } from '@arena/shared';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { BlockCharacter } from '../characters/BlockCharacter';
 import type { CharacterView } from '../characters/CharacterView';
 import { GltfCharacter } from '../characters/GltfCharacter';
 import { makeItem } from '../characters/items';
-import { loadFirst } from '../characters/loadModel';
+import { loadFirst, loadGlb } from '../characters/loadModel';
+import { Menu, type MatchConfig } from './Menu';
+import { Tutorial } from './Tutorial';
 import { Sfx } from './Audio';
 import { BotBrain } from './Bot';
 import { CameraRig } from './CameraRig';
@@ -44,7 +45,7 @@ import { IS_TOUCH, TouchControls } from './TouchControls';
 
 const TEAM_HEX: Record<Team, number> = { red: 0xe04848, blue: 0x4a7ff0 };
 /** Боти б'ють слабше, ніж гравець. */
-const BOT_DAMAGE_SCALE = 0.45;
+const BOT_DAMAGE_SCALE = DAMAGE.botPercent / 100;
 
 interface Actor {
   s: PlayerState;
@@ -63,10 +64,16 @@ interface Actor {
   /** Таймер наступного клубу диму. */
   smokeT: number;
   flameAcc: number;
+  /** Манекен у навчанні: стоїть і чекає влучань. */
+  dummy?: boolean;
+  /** Фіксована точка появи (навчання). */
+  home?: Vec3;
 }
 
 /** Пауза між вбивством і фразою вбивці, с. */
 const VOICE_DELAY = 0.9;
+/** Ймовірність, що вбивця скаже фразу (0.5 — у половині вбивств). */
+const VOICE_CHANCE = 0.5;
 
 interface LiveProjectile {
   p: Projectile;
@@ -74,6 +81,48 @@ interface LiveProjectile {
   mesh: THREE.Group;
   prev: Vec3;
   lamp: THREE.Object3D | null;
+  /** Яйце з пташкою: модель яйця, пташка всередині (з'являється, коли яйце «вилуплюється»). */
+  egg?: THREE.Object3D;
+  chick?: THREE.Object3D;
+  hatched?: boolean;
+}
+
+/** Через скільки секунд польоту яйце точно вилупиться (або раніше — поруч із ціллю). */
+const HATCH_AT = 0.55;
+/** Як часто Чорний маг б'є яйце ногою замість кидка рукою. */
+const KICK_CHANCE = 0.1;
+/** Заряджений удар ногою: скільки тримати до повної шкали, с; з якого моменту тиск — це вже заряд. */
+const CHARGE_FULL = 1.4;
+const CHARGE_START = 0.22;
+const HATCH_NEAR = 4.5;
+
+/** Моделі-снаряди з Tripo: копія сцени, приведена до розміру, низ — по центру, без «металу». */
+function propModel(gltf: { scene: THREE.Object3D }, size: number) {
+  const o = gltf.scene.clone(true);
+  const b = new THREE.Box3().setFromObject(o);
+  const dim = b.getSize(new THREE.Vector3());
+  o.scale.setScalar(size / Math.max(dim.x, dim.y, dim.z));
+  const b2 = new THREE.Box3().setFromObject(o);
+  o.position.sub(b2.getCenter(new THREE.Vector3()));
+  o.traverse((m) => {
+    const mesh = m as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mat = (mesh.material as THREE.MeshStandardMaterial).clone();
+    if (mat.isMeshStandardMaterial) {
+      mat.metalnessMap = null;
+      mat.metalness = 0;
+      mat.roughness = Math.max(mat.roughness, 0.6);
+      if (mat.map) {
+        mat.emissiveMap = mat.map;
+        mat.emissive.setScalar(1);
+        mat.emissiveIntensity = 0.35;
+      }
+    }
+    mesh.material = mat;
+  });
+  const holder = new THREE.Group();
+  holder.add(o);
+  return holder;
 }
 
 export class Game {
@@ -92,6 +141,11 @@ export class Game {
   private boxes = ARENA.boxes;
   private score: Record<Team, number> = { red: 0, blue: 0 };
   private playing = false;
+  private play: () => void = () => {};
+  private tutorial: Tutorial | null = null;
+  /** Снаряд, чий урон зараз рахуємо (для навчання). */
+  private curProj: LiveProjectile | null = null;
+  private tutCounted = new WeakSet<LiveProjectile>();
   private acc = 0;
   private last = 0;
   private fpsFrames = 0;
@@ -99,14 +153,19 @@ export class Game {
   private fps = 0;
   private models = new Map<CharId, GLTF | null>();
   private selected: CharId = 'sanych';
-  private opponent: CharId = 'dykyi';
+  private menu!: Menu;
   private tmpA = new THREE.Vector3();
   private tmpB = new THREE.Vector3();
   private tmpC = new THREE.Vector3();
+  private eggModel: THREE.Group | null = null;
+  private chickModel: THREE.Group | null = null;
+  private flamingoModel: THREE.Group | null = null;
   private tmpD = new THREE.Vector3();
 
-  constructor(root: HTMLElement) {
+  constructor(private root: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    // Площини відсікання — для смерті «попелом».
+    this.renderer.localClippingEnabled = true;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_TOUCH ? 1.25 : 1.75));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     root.appendChild(this.renderer.domElement);
@@ -150,16 +209,24 @@ export class Game {
       }
       void this.input.lock();
     };
+    this.play = play;
     this.hud.onPlayClick(play);
-    this.hud.setupCharSelect(this.selected, (id) => this.selectChar(id));
-    this.hud.setupCharSelect(this.opponent, (id) => this.selectOpponent(id), 'opp');
+    this.hud.onMenuClick(() => this.toMenu());
+    this.hud.showOverlay(false);
     this.renderer.domElement.addEventListener('click', () => {
-      if (!touch && !this.input.locked) play();
+      if (!touch && !this.input.locked && !this.menu.visible) play();
     });
     this.input.onLockChange = (locked) => {
       this.playing = locked;
-      this.hud.showOverlay(!locked);
+      this.hud.showOverlay(!locked && !this.menu.visible && !this.tutorial?.cardOpen);
     };
+    // Головне меню: повністю закриває арену, поки не почнеться бій.
+    this.menu = new Menu(root, (id, team) => this.makeView(id, team), (cfg) => {
+      this.startMatch(cfg);
+      play();
+    }, (id) => {
+      this.startTutorial(id);
+    });
   }
 
   async start() {
@@ -175,9 +242,31 @@ export class Game {
       }),
     );
 
+    // Снаряд Володаря Жовтків: яйце, з якого вилуплюється сердита пташка.
+    const [eggG, chickG, flamG] = await Promise.all([loadGlb('models/egg.glb'), loadGlb('models/chick.glb'), loadGlb('models/flamingo.glb')]);
+    if (flamG) {
+      // Ракета «Фламіндіч» (Tripo): модель дивиться в +Z → розвертаємо носом у -Z (напрям польоту).
+      this.flamingoModel = propModel(flamG, 0.62);
+      this.flamingoModel.children[0]!.rotation.y = Math.PI;
+      // Насичений рожевий: підфарбовуємо текстуру (і її «самосвітіння»).
+      this.flamingoModel.traverse((m) => {
+        const mat = (m as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+        if (!(m as THREE.Mesh).isMesh || !mat?.isMeshStandardMaterial) return;
+        mat.color.set(0xff5cb4);
+        mat.emissive.set(0xff4fae).multiplyScalar(0.8);
+      });
+    }
+    if (eggG) {
+      this.eggModel = propModel(eggG, 0.2);
+      this.eggModel.children[0]!.rotation.x = Math.PI / 2; // довгою віссю вздовж польоту
+    }
+    if (chickG) {
+      this.chickModel = propModel(chickG, 0.24);
+      this.chickModel.children[0]!.rotation.y = Math.PI / 2; // модель дивиться в +X → у бік польоту
+    }
+
+    // Поки в меню — порожня арена з гравцем-заглушкою; бійців розставляє startMatch.
     this.player = this.spawnActor('player', 'Ти', 'red', this.selected, null);
-    // Демо-режим 1 на 1: один бот-суперник, якого обираєш у меню.
-    this.spawnActor('bot0', getChar(this.opponent).name, 'blue', this.opponent, new BotBrain());
 
     this.last = performance.now();
     this.renderer.setAnimationLoop((t) => this.frame(t));
@@ -212,33 +301,106 @@ export class Game {
     return gltf ? new GltfCharacter(gltf, charId) : new BlockCharacter(charId, team);
   }
 
-  /** Суперник (єдиний бот): міняємо персонажа і респавнимо. */
-  private selectOpponent(id: CharId) {
-    this.opponent = id;
-    this.sfx.unlock();
-    const a = this.actors.find((x) => x.bot);
-    if (!a || a.s.charId === id) return;
-    this.scene.remove(a.view.root);
-    a.s.charId = id;
-    a.s.name = getChar(id).name;
-    a.view = this.makeView(id, a.s.team);
-    this.scene.add(a.view.root);
-    a.fireCd = 0;
-    this.respawn(a);
+  /** Новий бій з меню: прибираємо всіх і розставляємо обраних бійців. */
+  private startMatch(cfg: MatchConfig) {
+    this.tutorial?.destroy();
+    this.tutorial = null;
+    this.cancelCharge(this.player);
+    for (const a of this.actors) this.scene.remove(a.view.root, a.blob, a.ring);
+    this.actors.length = 0;
+    for (const lp of this.projectiles) this.scene.remove(lp.mesh);
+    this.projectiles.length = 0;
+    for (const t of this.tosses) this.scene.remove(t.mesh);
+    this.tosses.length = 0;
+    for (const h of this.handEggs.values()) this.scene.remove(h.mesh);
+    this.handEggs.clear();
+    this.timers.length = 0;
+    this.score = { red: 0, blue: 0 };
+    this.hud.setScore(0, 0);
+    this.world.setVote(0, 0);
+
+    this.selected = cfg.me;
+    this.player = this.spawnActor('player', 'Ти', 'red', cfg.me, null);
+    cfg.allies.forEach((id, i) => this.spawnActor(`ally${i}`, getChar(id).name, 'red', id, new BotBrain()));
+    cfg.enemies.forEach((id, i) => this.spawnActor(`bot${i}`, getChar(id).name, 'blue', id, new BotBrain()));
+    this.hud.setupFighters(
+      this.actors.map((a) => ({
+        key: a.s.id,
+        name: getChar(a.s.charId).name,
+        charId: a.s.charId,
+        team: a.s.team,
+        tag: a === this.player ? 'ТИ' : a.s.team === 'red' ? 'СОЮЗНИК' : 'БОТ',
+      })),
+    );
+    this.hud.setHp(PLAYER.maxHp);
+    this.hud.setDead(null);
+    this.menu.hide();
+    this.rig.addShake(0);
   }
 
-  private selectChar(id: CharId) {
-    this.selected = id;
-    this.sfx.unlock();
-    const a = this.player;
-    if (!a || a.s.charId === id) return;
-    this.scene.remove(a.view.root);
-    a.s.charId = id;
-    a.s.name = 'Ти';
-    a.view = this.makeView(id, a.s.team);
-    this.scene.add(a.view.root);
-    a.fireCd = 0;
-    this.respawn(a);
+  /** Навчання: ти, манекен навпроти й покрокові підказки. */
+  private startTutorial(id: CharId) {
+    this.startMatch({ mode: '1v1', me: id, allies: [], enemies: [] });
+    // Дві точки на відкритому місці ~11 м одна від одної, без перешкод між ними.
+    const wps = ARENA.waypoints;
+    // Вільна смуга від камери (4 м позаду гравця) до манекена, з запасом по боках.
+    const clear = (a: Vec3, b: Vec3) => {
+      const len = Math.hypot(b.x - a.x, b.z - a.z);
+      const ux = (b.x - a.x) / len;
+      const uz = (b.z - a.z) / len;
+      for (let t = -4.5; t <= len + 1.5; t += 0.5)
+        for (const side of [-1.6, 0, 1.6]) {
+          const x = a.x + ux * t - uz * side;
+          const z = a.z + uz * t + ux * side;
+          if (this.boxes.some((q) => q.max.y > 0.3 && x > q.min.x - 0.4 && x < q.max.x + 0.4 && z > q.min.z - 0.4 && z < q.max.z + 0.4)) return false;
+        }
+      return true;
+    };
+    let pair: [Vec3, Vec3] = [ARENA.spawns.red[0]!, ARENA.spawns.blue[0]!];
+    let best = Infinity;
+    for (const a of wps)
+      for (const b of wps) {
+        const d = Math.hypot(a.x - b.x, a.z - b.z);
+        if (d < 9 || d > 13 || !clear(a, b)) continue;
+        const score = Math.hypot((a.x + b.x) / 2, (a.z + b.z) / 2);
+        if (score < best) {
+          best = score;
+          pair = [a, b];
+        }
+      }
+    const other = id === 'lysyi' ? 'sanych' : 'lysyi';
+    const dummy = this.spawnActor('dummy', 'Манекен', 'blue', other, null);
+    dummy.dummy = true;
+    dummy.home = pair[1];
+    this.player.home = pair[0];
+    this.respawn(this.player, true);
+    this.respawn(dummy, true);
+    this.hud.setupFighters([
+      { key: 'player', name: getChar(id).name, charId: id, team: 'red', tag: 'ТИ' },
+      { key: 'dummy', name: 'Манекен', charId: other, team: 'blue', tag: 'ЦІЛЬ' },
+    ]);
+    this.tutorial = new Tutorial(this.root, id, {
+      resume: () => this.play(),
+      pause: () => {
+        this.cancelCharge(this.player);
+        this.playing = false;
+        this.hud.showOverlay(false);
+        if (this.input.locked) document.exitPointerLock();
+      },
+      exit: () => this.toMenu(),
+      restart: () => this.startTutorial(id),
+    });
+  }
+
+  /** З паузи — у головне меню. */
+  private toMenu() {
+    this.tutorial?.destroy();
+    this.tutorial = null;
+    if (this.input.locked) document.exitPointerLock();
+    this.playing = false;
+    this.hud.showOverlay(false);
+    this.cancelCharge(this.player);
+    this.menu.show();
   }
 
   private spawnActor(id: string, name: string, team: Team, charId: CharId, bot: BotBrain | null): Actor {
@@ -292,6 +454,7 @@ export class Game {
         best = sp;
       }
     }
+    if (a.home) best = a.home;
     Object.assign(a.s, newMoveState({ x: best.x, y: best.y + 0.05, z: best.z }));
     a.s.hp = PLAYER.maxHp;
     a.fuel = FLY.fuel;
@@ -299,6 +462,8 @@ export class Game {
     a.s.alive = true;
     a.s.respawnIn = 0;
     a.s.yaw = Math.atan2(best.x, best.z);
+    const foe = a.home ? this.actors.find((o) => o.s.team !== a.s.team && o.home) : undefined;
+    if (foe?.home) a.s.yaw = Math.atan2(-(foe.home.x - best.x), -(foe.home.z - best.z));
     a.s.pitch = 0;
     a.prev = { ...a.s.pos };
     a.view.respawn();
@@ -313,9 +478,19 @@ export class Game {
   private frame(now: number) {
     const dt = Math.min((now - this.last) / 1000, 0.1);
     this.last = now;
+    // У меню арену не рахуємо й не малюємо — у меню своя сцена.
+    if (this.menu.visible) return;
+
+    // Навчання: поки відкрита картка-підказка — світ стоїть, лише малюємо.
+    if (this.tutorial?.cardOpen) {
+      this.render(dt, this.acc / TICK_DT);
+      return;
+    }
+    if (this.tutorial) this.tutorial.update(dt);
 
     if (this.player.s.alive) {
       const look = this.input.applyLook(this.player.s.yaw, this.player.s.pitch);
+      if (this.tutorial && this.playing) this.tutorial.stats.look += Math.abs(look.yaw - this.player.s.yaw) + Math.abs(look.pitch - this.player.s.pitch);
       this.player.s.yaw = look.yaw;
       this.player.s.pitch = look.pitch;
     } else this.input.applyLook(0, 0);
@@ -358,21 +533,46 @@ export class Game {
 
       const speedScale = getChar(s.charId).speed * (a.bot ? BOT.speedFactor : 1);
       let input;
-      if (a.bot) {
-        const sees = this.playing ? this.botSees(a, this.player) : null;
-        a.bot.huntTarget = this.playing && this.player.s.alive ? this.player.s.pos : null;
+      if (a.dummy) {
+        // Манекен: якщо відкинуло — повертається на своє місце, далі стоїть обличчям до гравця.
+        const h = a.home ?? s.pos;
+        const dx = h.x - s.pos.x;
+        const dz = h.z - s.pos.z;
+        const far = Math.hypot(dx, dz) > 1.2;
+        const p = this.player.s.pos;
+        s.yaw = far ? Math.atan2(-dx, -dz) : Math.atan2(-(p.x - s.pos.x), -(p.z - s.pos.z));
+        input = { forward: far && s.grounded ? 1 : 0, right: 0, jump: false, yaw: s.yaw };
+      } else if (a.bot) {
+        // Ціль — найближчий ворог; видимий важливіший за невидимого.
+        let target: Actor | null = null;
+        let sees: Vec3 | null = null;
+        let best = Infinity;
+        if (this.playing) {
+          for (const o of this.actors) {
+            if (o === a || !o.s.alive || o.s.team === s.team) continue;
+            const v = this.botSees(a, o);
+            const score = Math.hypot(o.s.pos.x - s.pos.x, o.s.pos.z - s.pos.z) + (v ? 0 : 1000);
+            if (score < best) {
+              best = score;
+              target = o;
+              sees = v;
+            }
+          }
+        }
+        a.bot.huntTarget = target ? target.s.pos : null;
         input = a.bot.think(s.pos, s.yaw, dt, sees);
         s.yaw = input.yaw;
         s.pitch = input.pitch;
         a.bot.fireT -= dt;
         if (sees && BOT.canShoot && a.bot.fireT <= 0 && a.fireCd <= 0) {
           a.bot.fireT = BOT.fireIntervalMin + Math.random() * (BOT.fireIntervalMax - BOT.fireIntervalMin);
-          this.fire(a, this.player);
+          this.fire(a, target);
         }
       } else {
         const on = this.playing;
         input = { forward: on ? this.input.forward : 0, right: on ? this.input.right : 0, jump: on && this.input.jump, yaw: s.yaw };
-        if (on && this.input.fireHeld && a.fireCd <= 0) this.fire(a, null);
+        if (a.view.kickWindup && a.view.holdKick) this.chargeInput(a, on, dt);
+        else if (on && this.input.fireHeld && a.fireCd <= 0) this.fire(a, null);
       }
 
       // Політ: Space у повітрі — тяга вгору, поки є паливо.
@@ -393,6 +593,12 @@ export class Game {
       if (canFly && s.pos.y > ceiling) {
         s.pos.y = ceiling;
         if (s.vel.y > 0) s.vel.y = 0;
+      }
+      if (a === this.player && this.tutorial && this.playing) {
+        const t = this.tutorial.stats;
+        t.move += Math.hypot(s.pos.x - a.prev.x, s.pos.z - a.prev.z);
+        if (ev.jumped) t.jump++;
+        if (a.flying) t.fly += dt;
       }
       if (ev.jumped) {
         a.view.jump();
@@ -440,7 +646,281 @@ export class Game {
   private fire(a: Actor, target: Actor | null) {
     const w = WEAPONS[getChar(a.s.charId).weapon];
     a.fireCd = w.cooldown;
-    const muzzle = a.view.getMuzzle(new THREE.Vector3());
+    // Персонаж із замахом: спершу анімація, снаряд вилітає з руки в кінці замаху.
+    const windup = a.view.windup ?? 0;
+    const kw = a.view.kickWindup;
+    // Випадковий удар ногою — лише в ботів (гравець заряджає його, тримаючи мишку).
+    if (kw && a.bot && a.view.getKickPoint && Math.random() < KICK_CHANCE) {
+      // Фокус: підкидає яйце лівою рукою і б'є по ньому ногою.
+      a.fireCd = Math.max(w.cooldown, kw + 0.3);
+      a.view.shoot(true);
+      this.startToss(a, kw);
+      this.later(kw, () => {
+        this.endToss(a);
+        if (!a.s.alive) return;
+        const foot = a.view.getKickPoint!(new THREE.Vector3());
+        this.sfx.kick(a === this.player ? 1 : this.volumeFor(a.s.pos));
+        this.release(a, target, w, false, foot, DAMAGE.eggKickPercent / 100);
+      });
+    } else if (windup > 0) {
+      a.view.shoot();
+      // Яйце весь замах у руці — і саме з кисті воно зривається; одразу ж у руці з'являється нове.
+      this.later(windup, () => {
+        if (!a.s.alive) return;
+        this.release(a, target, w, false);
+        const h = this.handEggs.get(a);
+        if (h) h.hideT = 0.07;
+      });
+    } else this.release(a, target, w, true);
+  }
+
+  // ---------- Заряджений удар ногою ----------
+  private holdT = 0;
+  private charge: { t: number; egg: THREE.Object3D; swirl: THREE.Group; k: number } | null = null;
+
+  /** Клік — звичайний кидок; тримаєш — заряджає удар ногою (відпустив або шкала повна — б'є). */
+  private chargeInput(a: Actor, on: boolean, dt: number) {
+    const held = on && this.input.fireHeld && a.s.alive;
+    if (held) {
+      this.holdT += dt;
+      if (!this.charge && this.holdT >= CHARGE_START && a.fireCd <= 0) this.startCharge(a);
+      if (this.charge) {
+        this.charge.t += dt;
+        this.charge.k = Math.min(1, this.charge.t / CHARGE_FULL);
+        if (this.charge.k >= 1) this.releaseCharge(a);
+      }
+      return;
+    }
+    if (this.charge) this.releaseCharge(a);
+    else if (this.holdT > 0 && a.s.alive && on && a.fireCd <= 0) this.fire(a, null);
+    this.holdT = 0;
+  }
+
+  private startCharge(a: Actor) {
+    a.view.holdKick!(0);
+    const egg = this.eggModel ? this.eggModel.clone(true) : makeItem('egg');
+    this.scene.add(egg);
+    const swirl = this.makeSwirl();
+    this.scene.add(swirl);
+    this.charge = { t: 0, egg, swirl, k: 0 };
+  }
+
+  /** Міні-смерч: кілька прозорих смугастих конусів, що крутяться в різні боки. */
+  private swirlTex: THREE.CanvasTexture | null = null;
+  private makeSwirl() {
+    if (!this.swirlTex) {
+      // Дві широкі м'які смуги повітря (розмиті краї), що йдуть по спіралі.
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 128;
+      const x = c.getContext('2d')!;
+      x.filter = 'blur(7px)';
+      x.lineCap = 'round';
+      for (let i = 0; i < 2; i++) {
+        const ox = i * 128;
+        x.strokeStyle = 'rgba(240,246,255,0.75)';
+        x.lineWidth = 26;
+        x.beginPath();
+        x.moveTo(ox - 90, 140);
+        x.bezierCurveTo(ox, 110, ox + 110, 40, ox + 230, -12);
+        x.stroke();
+        // Тонший «хвіст» поруч — щоб не виглядало як рівна стрічка.
+        x.strokeStyle = 'rgba(255,255,255,0.35)';
+        x.lineWidth = 10;
+        x.beginPath();
+        x.moveTo(ox - 40, 140);
+        x.bezierCurveTo(ox + 50, 112, ox + 150, 50, ox + 270, -12);
+        x.stroke();
+      }
+      this.swirlTex = new THREE.CanvasTexture(c);
+      this.swirlTex.wrapS = this.swirlTex.wrapT = THREE.RepeatWrapping;
+    }
+    const g = new THREE.Group();
+    // Лійка: широка вгорі, вузька внизу; другий шар трохи менший і крутиться швидше.
+    const layers = [
+      { top: 0.6, bot: 0.16, h: 1.25, speed: 1 },
+      { top: 0.42, bot: 0.12, h: 1.0, speed: 1.6 },
+    ];
+    for (const l of layers) {
+      const tex = this.swirlTex.clone();
+      tex.needsUpdate = true;
+      tex.repeat.set(2, 1);
+      const m = new THREE.Mesh(
+        new THREE.CylinderGeometry(l.top, l.bot, l.h, 32, 1, true),
+        new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false }),
+      );
+      m.userData.dir = l.speed;
+      g.add(m);
+    }
+    return g;
+  }
+
+  /** Кадр заряду: яйце висить перед ногою й росте, навколо крутиться смерч, екран тремтить, шкала над головою. */
+  private tickCharge(dt: number) {
+    const c = this.charge;
+    const a = this.player;
+    if (!c) {
+      this.hud.setCharge(null);
+      return;
+    }
+    if (!a.s.alive) {
+      this.cancelCharge(a);
+      return;
+    }
+    const k = c.k;
+    a.view.holdKick!(k);
+    const fwdX = -Math.sin(a.s.yaw);
+    const fwdZ = -Math.cos(a.s.yaw);
+    const r = a.render;
+    const size = 1 + k * 1.3;
+    // Справа попереду (під праву ногу) — щоб з камери за спиною було видно, як воно росте.
+    c.egg.position.set(r.x + fwdX * 1.1 - fwdZ * 0.75, r.y + 1.4 + Math.sin(c.t * 9) * 0.04 * (1 + k), r.z + fwdZ * 1.1 + fwdX * 0.75);
+    c.egg.scale.setScalar(2.4 * size * (1 + Math.sin(c.t * 30) * 0.03 * k));
+    c.egg.rotation.y += dt * (3 + k * 14);
+    c.egg.rotation.z = Math.sin(c.t * 23) * 0.15 * k;
+    c.swirl.position.copy(c.egg.position).y -= 0.15;
+    c.swirl.scale.setScalar(0.6 + k * 1.1);
+    for (const m of c.swirl.children as THREE.Mesh[]) {
+      m.rotation.y += dt * (6 + k * 18) * m.userData.dir;
+      const mat = m.material as THREE.MeshBasicMaterial;
+      mat.opacity = Math.min(0.6, 0.12 + k * 0.5);
+      mat.map!.offset.y -= dt * (1 + k * 2);
+    }
+    // Пилюка / сніг, що затягує у вихор.
+    // Сніг і пил по спіралі: летять по дотичній і вгору — видно, що повітря крутиться.
+    const nDust = Math.round(dt * (40 + k * 120));
+    for (let i = 0; i < nDust; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rr = (0.35 + Math.random() * 0.5) * (0.6 + k * 1.1);
+      this.tmpA.set(c.egg.position.x + Math.cos(ang) * rr, c.egg.position.y - 0.9 + Math.random() * 1.2, c.egg.position.z + Math.sin(ang) * rr);
+      this.tmpB.set(-Math.sin(ang) * 2.2 - Math.cos(ang) * 0.6, 0.9, Math.cos(ang) * 2.2 - Math.sin(ang) * 0.6);
+      this.effects.burst(this.tmpA, this.tmpB, 1, [0xffffff, 0xe6eef8, 0xcfd8e3], { speed: 2.5 + k * 3, spread: 0.12, size: 0.02 + Math.random() * 0.025, life: 0.45, gravity: -1.5 });
+    }
+    this.rig.addShake(dt * (0.25 + k * 1.1));
+    // Шкала — над головою (у центрі над персонажем).
+    const head = this.tmpC.set(r.x, r.y + 3.05, r.z).project(this.rig.camera);
+    const el = this.renderer.domElement;
+    this.hud.setCharge(k, (head.x * 0.5 + 0.5) * el.clientWidth, (-head.y * 0.5 + 0.5) * el.clientHeight);
+  }
+
+  private cancelCharge(a: Actor) {
+    const c = this.charge;
+    if (!c) return;
+    this.scene.remove(c.egg, c.swirl);
+    this.charge = null;
+    a.view.holdKick?.(null);
+    this.hud.setCharge(null);
+    this.holdT = 0;
+  }
+
+  /** Відпустив (або повна шкала): нога б'є, яйце летить — більше й сильніше залежно від заряду. */
+  private releaseCharge(a: Actor) {
+    const c = this.charge;
+    if (!c) return;
+    const k = c.k;
+    const from = c.egg.position.clone();
+    const strike = a.view.kickStrike ?? 0.15;
+    a.view.shoot(true);
+    if (a === this.player && this.tutorial) this.tutorial.stats.kicks++;
+    this.charge = null;
+    this.hud.setCharge(null);
+    this.holdT = 0;
+    a.fireCd = 0.5;
+    // Смерч розлітається, яйце ще мить висить — і нога його б'є.
+    this.later(strike, () => {
+      this.scene.remove(c.egg, c.swirl);
+      if (!a.s.alive) return;
+      const w = WEAPONS[getChar(a.s.charId).weapon];
+      const power = (DAMAGE.eggKickPercent + (DAMAGE.eggKickMaxPercent - DAMAGE.eggKickPercent) * k) / 100;
+      this.sfx.kick(1);
+      this.rig.addShake(0.25 + k * 0.5);
+      this.effects.burst(from, this.tmpB.set(-Math.sin(a.s.yaw), 0.3, -Math.cos(a.s.yaw)), 14 + Math.round(k * 20), [0xffffff, 0xe6eef8], { speed: 4 + k * 5, spread: 1, size: 0.04, life: 0.5, gravity: 2 });
+      const B = DAMAGE.eggKickBlast;
+      const blast = { radius: B.radius * (0.6 + 0.4 * k), damage: B.damage * (0.4 + 0.6 * k) };
+      this.release(a, null, w, false, from, power, 1 + k * 1.3, 1 + k * 0.35, blast);
+    });
+  }
+
+  /** Яйце, яке Чорний маг завжди тримає в правій руці (після кидка одразу з'являється нове). */
+  private handEggs = new Map<Actor, { mesh: THREE.Object3D; hideT: number }>();
+  private tickInHand(dt: number) {
+    for (const a of this.actors) {
+      if (!a.view.windup || !this.eggModel || getChar(a.s.charId).weapon !== 'egg') continue;
+      let h = this.handEggs.get(a);
+      if (!h) {
+        const mesh = this.eggModel.clone(true);
+        mesh.scale.setScalar(1.65);
+        this.scene.add(mesh);
+        h = { mesh, hideT: 0 };
+        this.handEggs.set(a, h);
+      }
+      h.hideT -= dt;
+      const busy = (a === this.player && !!this.charge) || this.tosses.some((t) => t.a === a);
+      h.mesh.visible = a.s.alive && h.hideT <= 0 && !busy;
+      if (h.mesh.visible) a.view.getMuzzle(h.mesh.position);
+    }
+  }
+
+  /** Попіл: на лінії розсипання сиплються чорні пластівці й розлітаються за вітром угору. */
+  private ashWind = new THREE.Vector3(0.8, 0, 0.3);
+  private tickAsh(dt: number) {
+    for (const a of this.actors) {
+      if (a.s.alive) continue;
+      const line = a.view.ashLine?.();
+      if (!line) continue;
+      // Дрібний попіл з усього тіла одразу — і вітер його розносить.
+      const n = Math.max(1, Math.round(dt * 520));
+      for (let i = 0; i < n; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const h = Math.random();
+        const r = Math.random() * (0.18 + 0.22 * (1 - h));
+        this.tmpA.set(line.x + Math.cos(ang) * r, line.y0 + (line.y1 - line.y0) * h, line.z + Math.sin(ang) * r);
+        this.tmpB.set(this.ashWind.x + Math.cos(ang) * 0.5, 0.5 + Math.random() * 0.6, this.ashWind.z + Math.sin(ang) * 0.5);
+        this.effects.burst(this.tmpA, this.tmpB, 1, [0x0b0b0b, 0x1c1a1a, 0x2a2626, 0x3a3434], { speed: 0.8 + Math.random() * 1.4, spread: 0.6, size: 0.01 + Math.random() * 0.014, life: 1.3 + Math.random() * 1.3, gravity: -0.35 });
+      }
+    }
+  }
+
+  /** Яйце, підкинуте перед ударом ногою: летить із руки вгору й падає на стопу. */
+  private tosses: { a: Actor; mesh: THREE.Object3D; t: number; dur: number; from: THREE.Vector3; startPos: THREE.Vector3 }[] = [];
+  private startToss(a: Actor, dur: number) {
+    if (!this.eggModel || !a.view.getTossHand) return;
+    const mesh = this.eggModel.clone(true);
+    mesh.scale.setScalar(2.4);
+    const from = a.view.getTossHand(new THREE.Vector3());
+    mesh.position.copy(from);
+    this.scene.add(mesh);
+    this.tosses.push({ a, mesh, t: 0, dur, from, startPos: new THREE.Vector3(a.s.pos.x, a.s.pos.y, a.s.pos.z) });
+  }
+  private endToss(a: Actor) {
+    for (let i = this.tosses.length - 1; i >= 0; i--) {
+      if (this.tosses[i]!.a !== a) continue;
+      this.scene.remove(this.tosses[i]!.mesh);
+      this.tosses.splice(i, 1);
+    }
+  }
+  private tickTosses(dt: number) {
+    for (const ts of this.tosses) {
+      ts.t += dt;
+      // Рука вилітає з першої третини: яйце в руці, далі — дуга вгору й на ногу.
+      const u = THREE.MathUtils.clamp((ts.t / ts.dur - 0.2) / 0.8, 0, 1);
+      const a = ts.a;
+      const start = this.tmpA.copy(ts.from).add(this.tmpB.set(a.s.pos.x - ts.startPos.x, a.s.pos.y - ts.startPos.y, a.s.pos.z - ts.startPos.z));
+      if (u <= 0) {
+        a.view.getTossHand?.(ts.mesh.position);
+      } else {
+        const foot = a.view.getKickPoint!(this.tmpC);
+        ts.mesh.position.copy(start).lerp(foot, u);
+        ts.mesh.position.y += 4 * 1.1 * u * (1 - u);
+      }
+      ts.mesh.rotation.x += dt * 9;
+      ts.mesh.rotation.z += dt * 5;
+      if (!a.s.alive) ts.mesh.visible = false;
+    }
+  }
+
+  private release(a: Actor, target: Actor | null, w: WeaponDef, anim: boolean, from?: THREE.Vector3, power = 1, size = 1, speedK = 1, blast?: { radius: number; damage: number }) {
+    const muzzle = from ?? a.view.getMuzzle(new THREE.Vector3());
 
     let aim: THREE.Vector3;
     if (target) {
@@ -451,7 +931,7 @@ export class Game {
     } else aim = this.aimPoint(a);
 
     // Балістика: снаряд із гравітацією полетить так, щоб упасти в точку прицілу.
-    const bd = ballisticDir(muzzle, aim, w.speed, w.gravity);
+    const bd = ballisticDir(muzzle, aim, w.speed * speedK, w.gravity);
     const dir = bd ? new THREE.Vector3(bd.x, bd.y, bd.z) : aim.clone().sub(muzzle).normalize().setY(0.7).normalize();
 
     for (let i = 0; i < w.count; i++) {
@@ -460,10 +940,10 @@ export class Game {
         const off = ((i / (w.count - 1)) * 2 - 1) * THREE.MathUtils.degToRad(w.spread);
         d.applyAxisAngle(new THREE.Vector3(0, 1, 0), off);
       }
-      this.spawnProjectile(a, w, muzzle, d);
+      this.spawnProjectile(a, w, muzzle, d, power, size, speedK, blast);
     }
 
-    a.view.shoot();
+    if (anim) a.view.shoot();
     const isPlayer = a === this.player;
     const vol = isPlayer ? 1 : this.volumeFor(a.s.pos);
     if (w.kind === 'flamingo') {
@@ -490,26 +970,42 @@ export class Game {
     return Math.max(0.15, 1 - d / 40);
   }
 
-  private spawnProjectile(owner: Actor, w: WeaponDef, from: THREE.Vector3, dir: THREE.Vector3) {
+  private spawnProjectile(owner: Actor, w: WeaponDef, from: THREE.Vector3, dir: THREE.Vector3, power = 1, size = 1, speedK = 1, blast?: { radius: number; damage: number }) {
     const p: Projectile = {
       id: this.projId++,
       kind: w.kind,
       ownerId: owner.s.id,
       pos: { x: from.x, y: from.y, z: from.z },
-      vel: { x: dir.x * w.speed, y: dir.y * w.speed, z: dir.z * w.speed },
+      vel: { x: dir.x * w.speed * speedK, y: dir.y * w.speed * speedK, z: dir.z * w.speed * speedK },
       age: 0,
       spin: 0,
       alive: true,
+      power,
+      size,
+      blast,
     };
     // Трохи швидкості власника — кидок «на бігу» відчувається природно.
     p.vel.x += owner.s.vel.x * 0.4;
     p.vel.z += owner.s.vel.z * 0.4;
-    const mesh = makeItem(w.kind);
+    let mesh = makeItem(w.kind);
+    let egg: THREE.Object3D | undefined;
+    let chick: THREE.Object3D | undefined;
+    if (w.kind === 'flamingo' && this.flamingoModel) mesh = this.flamingoModel.clone(true);
+    if (w.kind === 'egg' && this.eggModel) {
+      mesh = new THREE.Group();
+      egg = this.eggModel.clone(true);
+      mesh.add(egg);
+      if (this.chickModel) {
+        chick = this.chickModel.clone(true);
+        chick.visible = false;
+        mesh.add(chick);
+      }
+    }
     // Снаряди крупніші, ніж у руці, щоб у польоті було видно, що летить.
-    mesh.scale.setScalar(w.kind === 'flamingo' ? 2 : w.kind === 'egg' ? 2.2 : 1.6);
+    mesh.scale.setScalar(w.kind === 'flamingo' ? 2 : w.kind === 'egg' ? 3.3 * size : 1.6);
     mesh.position.copy(from);
     this.scene.add(mesh);
-    this.projectiles.push({ p, owner, mesh, prev: { ...p.pos }, lamp: mesh.getObjectByName('lamp') ?? null });
+    this.projectiles.push({ p, owner, mesh, prev: { ...p.pos }, lamp: mesh.getObjectByName('lamp') ?? null, egg, chick, hatched: false });
   }
 
   private tickProjectiles(dt: number) {
@@ -519,6 +1015,7 @@ export class Game {
       const { list, boxes } = this.enemyBoxes(lp.owner);
       const ev = stepProjectile(lp.p, dt, this.boxes, boxes);
       if (ev) this.onProjectileEvent(lp, ev, list);
+      this.curProj = null;
       if (!lp.p.alive) {
         this.scene.remove(lp.mesh);
         this.projectiles.splice(i, 1);
@@ -536,32 +1033,37 @@ export class Game {
       this.effects.burst(pos, n, 4, [0xffffff, 0x1d1f24], { speed: 2, size: 0.04, life: 0.3 });
       return;
     }
-    const scale = lp.owner.bot ? BOT_DAMAGE_SCALE : 1;
+    const botScale = lp.owner.bot ? BOT_DAMAGE_SCALE : 1;
+    const scale = botScale * (lp.p.power ?? 1);
+    const blastR = lp.p.blast?.radius ?? w.blast;
+    const blastDmg = lp.p.blast?.damage ?? w.blastDamage;
+    const knock = lp.p.blast ? 9 : w.knock;
     const vdir = new THREE.Vector3(lp.p.vel.x, lp.p.vel.y, lp.p.vel.z).normalize();
 
     // Пряме влучання.
+    this.curProj = lp;
     const direct = ev.target >= 0 ? targets[ev.target] : undefined;
     if (direct) this.damage(lp.owner, direct, w.damage * scale, vdir, w.knock);
 
     // Вибух: урон і відкидання спадають від центру; власника лише відкидає (rocket jump).
-    if (w.blast > 0) {
+    if (blastR > 0) {
       for (const o of this.actors) {
         if (!o.s.alive) continue;
         const chest = this.tmpA.set(o.s.pos.x, o.s.pos.y + 0.9, o.s.pos.z);
         const d = chest.distanceTo(pos);
-        if (d > w.blast) continue;
-        const k = 1 - d / w.blast;
+        if (d > blastR) continue;
+        const k = 1 - d / blastR;
         const away = chest.clone().sub(pos).setY(0);
         if (away.lengthSq() < 1e-4) away.set(vdir.x, 0, vdir.z);
         away.normalize().setY(0.7).normalize();
         if (o === lp.owner) {
-          o.s.vel.x += away.x * w.knock * k * 0.8;
-          o.s.vel.z += away.z * w.knock * k * 0.8;
-          o.s.vel.y = Math.max(o.s.vel.y, w.knock * k * 0.9);
+          o.s.vel.x += away.x * knock * k * 0.8;
+          o.s.vel.z += away.z * knock * k * 0.8;
+          o.s.vel.y = Math.max(o.s.vel.y, knock * k * 0.9);
           continue;
         }
         if (o.s.team === lp.owner.s.team) continue;
-        this.damage(lp.owner, o, w.blastDamage * (o === direct ? 1 : k) * scale, away, w.knock * k, true);
+        this.damage(lp.owner, o, blastDmg * (o === direct ? 1 : k) * (lp.p.blast ? botScale : scale), away, knock * k, true);
       }
     }
 
@@ -582,8 +1084,19 @@ export class Game {
         break;
       case 'egg':
         this.effects.burst(pos, n, 12, [0xffd54a, 0xfff3c4, 0xffffff], { speed: 4, spread: 1, size: 0.06, life: 0.45 });
+        // Пташка врізалась: жовтий пух і зірочки.
+        if (lp.hatched) this.effects.burst(pos, n, 16, [0xffe14a, 0xffc21a, 0xfff7b0, 0xff8a1a], { speed: 5, spread: 1.4, size: 0.05, life: 0.7, gravity: 3 });
         this.effects.decal(pos, n, 0xf5c518, 2.2);
         this.sfx.splat();
+        if (lp.p.blast) {
+          // Заряджене яйце з ноги — вибухає жовтком і полум'ям.
+          const R = lp.p.blast.radius;
+          this.effects.explosion(pos, R * 0.8, 0xffc23a);
+          this.effects.burst(pos, n, 30, [0xffd54a, 0xffae2a, 0xfff3c4, 0xffffff], { speed: 9, spread: 1.2, size: 0.09, life: 0.7 });
+          this.effects.decal(pos, n, 0x1a1414, R * 1.4);
+          this.sfx.boom(vol);
+          this.shakeNear(ev.pos, 0.3 + R * 0.12);
+        }
         break;
       case 'shovel':
         this.effects.burst(pos, n, 14, [0xfff2a8, 0xffc04d, 0xcfd6de], { speed: 7, spread: 0.8, size: 0.05, life: 0.35 });
@@ -601,6 +1114,16 @@ export class Game {
 
   private damage(shooter: Actor, victim: Actor, amount: number, dir: THREE.Vector3, knock: number, splash = false) {
     if (!victim.s.alive || victim.s.team === shooter.s.team) return;
+    if (this.tutorial && shooter === this.player && victim.dummy) {
+      const t = this.tutorial.stats;
+      const lp = this.curProj;
+      // Один снаряд — одне влучання (пряме чи вибухом поруч).
+      if (!lp || !this.tutCounted.has(lp)) {
+        if (lp) this.tutCounted.add(lp);
+        t.hits++;
+        if (lp?.p.blast && (lp.p.power ?? 1) >= DAMAGE.eggKickMaxPercent / 100 - 0.05) t.fullKickHits++;
+      }
+    }
     victim.s.hp -= amount;
     const hl = Math.hypot(dir.x, dir.z) || 1;
     victim.s.vel.x += (dir.x / hl) * knock;
@@ -706,7 +1229,8 @@ export class Game {
       const taunts = kc.taunts;
       // Озвучений герой каже фразу голосом (з паузою — щоб жертва встигла «здутися»); табличка — лише якщо озвучки немає.
       const spoke = !!kc.voiceKill && this.sfx.hasVoice(kc.voiceKill);
-      if (spoke) {
+      // Говорить не щоразу — у VOICE_CHANCE випадків, щоб не набридало.
+      if (spoke && Math.random() < VOICE_CHANCE) {
         const k = killer;
         const lines = kc.voiceKill!;
         this.later(VOICE_DELAY, () => this.sfx.voice(lines, k === this.player ? 1 : this.volumeFor(k.s.pos), k === this.player ? 0 : this.panFor(k.s.pos)));
@@ -733,6 +1257,10 @@ export class Game {
         const g = Math.max(this.groundUnder(at), 0);
         this.effects.burst(this.tmpD.set(at.x, g + 0.1, at.z), this.tmpB.set(0, 1, 0), 22, [0x5cff3a, 0x2fbf1f, 0xb8ff6a], { speed: 4, spread: 1.4, size: 0.07, life: 0.6, gravity: 14 });
       });
+    } else if (victim.view.ashLine) {
+      // Чорний маг застигає в повітрі й розсипається чорним попелом.
+      victim.s.vel.x = victim.s.vel.z = 0;
+      victim.s.vel.y = Math.min(victim.s.vel.y, 0);
     } else {
       victim.s.vel.x += dir.x * 4;
       victim.s.vel.z += dir.z * 4;
@@ -740,7 +1268,7 @@ export class Game {
     }
     victim.view.die();
     const chest = new THREE.Vector3(victim.s.pos.x, victim.s.pos.y + 1.1, victim.s.pos.z);
-    if (!shrinker) this.effects.burst(chest, new THREE.Vector3(dir.x, 0.6, dir.z), 36, [TEAM_HEX[victim.s.team], 0x222222, 0xffffff], { speed: 7, spread: 1.1, size: 0.11, life: 1.1, gravity: 20 });
+    if (!shrinker && !victim.view.ashLine) this.effects.burst(chest, new THREE.Vector3(dir.x, 0.6, dir.z), 36, [TEAM_HEX[victim.s.team], 0x222222, 0xffffff], { speed: 7, spread: 1.1, size: 0.11, life: 1.1, gravity: 20 });
     this.hud.killfeed(killer?.s.name ?? 'Гравітація', killer?.s.team ?? victim.s.team, victim.s.name, victim.s.team);
     if (victim === this.player) {
       this.hud.setHp(0);
@@ -750,6 +1278,31 @@ export class Game {
   }
 
   // ---------- Рендер ----------
+
+  /** Чи є ворог власника снаряда ближче за `r` метрів. */
+  private nearEnemy(lp: LiveProjectile, r: number) {
+    const p = lp.p.pos;
+    for (const a of this.actors) {
+      if (!a.s.alive || a.s.team === lp.owner.s.team) continue;
+      const dx = a.s.pos.x - p.x;
+      const dy = a.s.pos.y + 1 - p.y;
+      const dz = a.s.pos.z - p.z;
+      if (dx * dx + dy * dy + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
+  /** Яйце тріскає — вилітає пташка: шкаралупа врізнобіч, пух, писк. */
+  private hatch(lp: LiveProjectile) {
+    lp.hatched = true;
+    (lp.p as { hatchAge?: number }).hatchAge = lp.p.age;
+    if (lp.egg) lp.egg.visible = false;
+    if (lp.chick) lp.chick.visible = true;
+    const v = this.tmpB.set(lp.p.vel.x, lp.p.vel.y, lp.p.vel.z).normalize();
+    this.effects.burst(lp.mesh.position, this.tmpC.copy(v).negate(), 10, [0xfffaf0, 0xf3e6cc, 0xffffff], { speed: 3.5, spread: 1.6, size: 0.05, life: 0.6, gravity: 9 });
+    this.effects.burst(lp.mesh.position, v, 5, [0xffe14a, 0xfff7b0], { speed: 2, spread: 1.2, size: 0.035, life: 0.5, gravity: 2 });
+    this.sfx.chirp(this.volumeFor(lp.p.pos));
+  }
 
   /** Відкладена дія в ігровому часі (для коротких послідовностей ефектів). */
   private timers: { t: number; fn: () => void }[] = [];
@@ -830,8 +1383,16 @@ export class Game {
           lp.lamp.visible = Math.sin(p.age * (8 + (1 - left / WEAPONS.penguin.fuse) * 40)) > 0;
         }
       } else {
+        // Яйце зривається з руки маленьким (як у кисті) і за мить виростає до «польотного» розміру.
+        if (lp.egg && (p.size ?? 1) === 1) lp.mesh.scale.setScalar(3.3 * (p.size ?? 1) * Math.min(1, 0.5 + (p.age / 0.18) * 0.5));
         lp.mesh.lookAt(lp.mesh.position.x - v.x, lp.mesh.position.y - v.y, lp.mesh.position.z - v.z);
-        if (p.kind === 'shovel' || p.kind === 'egg') lp.mesh.rotateX(p.spin);
+        if (lp.chick && !lp.hatched && (p.age > HATCH_AT || this.nearEnemy(lp, HATCH_NEAR))) this.hatch(lp);
+        if (lp.hatched && lp.chick) {
+          // Пташка летить дзьобом уперед, «гребе» крилами (хитається) і злісно підстрибує.
+          lp.chick.rotation.set(Math.sin(p.age * 9) * 0.15, 0, Math.sin(p.age * 38) * 0.35);
+          const k = Math.min(1, (p.age - (lp.p as { hatchAge?: number }).hatchAge!) / 0.15);
+          lp.chick.scale.setScalar(0.4 + 0.6 * k + Math.sin(p.age * 38) * 0.05);
+        } else if (p.kind === 'shovel' || p.kind === 'egg') lp.mesh.rotateX(p.spin);
         if (p.kind === 'flamingo' && Math.random() < 0.7) {
           this.effects.burst(lp.mesh.position, v.normalize().negate(), 1, [0xffd27a, 0xff9a2e, 0xffffff], { speed: 1.5, spread: 0.4, size: 0.07, life: 0.35, gravity: -1 });
         }
@@ -846,8 +1407,13 @@ export class Game {
     const headDist = this.rig.camera.position.distanceTo(this.tmpA.set(p.render.x, p.render.y + 1.5, p.render.z));
     p.view.root.visible = headDist > 1.1;
     this.tickTimers(dt);
+    this.tickTosses(dt);
+    this.tickAsh(dt);
+    this.tickCharge(dt);
+    this.tickInHand(dt);
     this.effects.update(dt);
     this.hud.setHp(p.s.hp);
+    for (const a of this.actors) this.hud.updateFighter(a.s.id, a.s.hp, a.s.alive, a.s.respawnIn);
     const pw = WEAPONS[getChar(p.s.charId).weapon];
     this.hud.setWeapon(pw.name, 1 - Math.max(0, p.fireCd) / pw.cooldown);
     this.hud.setFuel(getChar(p.s.charId).canFly ? p.fuel / FLY.fuel : null);

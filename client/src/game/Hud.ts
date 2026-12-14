@@ -1,4 +1,4 @@
-import { CHARACTERS, PLAYER, RESPAWN_DELAY, WEAPONS, type CharId, type Team } from '@arena/shared';
+import { PLAYER, RESPAWN_DELAY, type CharId, type Team } from '@arena/shared';
 
 export class Hud {
   readonly el: HTMLDivElement;
@@ -26,6 +26,23 @@ export class Hud {
   private hitTimer = 0;
   private lastHp = -1;
   private spread = 0;
+  private charge: HTMLElement | null = null;
+  private chargeFill: HTMLElement | null = null;
+
+  /** Шкала сили удару над головою (k 0…1, екранні координати); null — сховати. */
+  setCharge(k: number | null, x = 0, y = 0) {
+    this.charge ??= this.q('.charge');
+    this.chargeFill ??= this.q('.charge-fill');
+    if (k === null) {
+      this.charge.classList.remove('on', 'full');
+      return;
+    }
+    this.charge.classList.add('on');
+    this.charge.classList.toggle('full', k >= 0.999);
+    this.charge.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`;
+    this.chargeFill.style.width = `${(k * 100).toFixed(1)}%`;
+    this.chargeFill.style.background = `hsl(${(110 - k * 110).toFixed(0)}, 90%, 52%)`;
+  }
 
   constructor(parent: HTMLElement) {
     this.el = document.createElement('div');
@@ -34,33 +51,37 @@ export class Hud {
       <div class="vignette"></div>
       <div class="crosshair"><i class="dot"></i><i class="l"></i><i class="r"></i><i class="t"></i><i class="b"></i></div>
       <div class="hitmarker"></div>
-      <div class="score shadow"><div class="red">ЗА 0</div><div class="mid">ПОТУЖНА РАДА</div><div class="blue">ПРОТИ 0</div></div>
+      <div class="charge"><div class="charge-fill"></div></div>
+      <div class="fighters"><div class="fside red"></div><div class="fcenter"><div class="fscore"><b class="red">0</b><i>:</i><b class="blue">0</b></div><small>ПОТУЖНА РАДА</small></div><div class="fside blue"></div></div>
       <div class="stats shadow"></div>
       <div class="killfeed"></div>
       <div class="hp shadow"><div class="num">100</div><div class="bar"><div class="fill"></div><div class="ghost"></div></div></div>
       <div class="weapon shadow"><div class="fuel"><span>ПОЛІТ · тримай Space</span><div class="wbar"><div class="ffill"></div></div></div><div class="wname"></div><div class="wbar"><div class="wfill"></div></div></div>
       <div class="dead shadow">ВИБУТО<small></small></div>
       <div class="overlay"><div class="card">
-        <h1>Потужна Рада 3D</h1>
-        <p>Бій 1 на 1. Обери себе:</p>
-        <div class="chars me"></div>
-        <p>І проти кого граєш:</p>
-        <div class="chars opp"></div>
-        <div class="play">Клікни, щоб грати</div>
-        <table>
-          <tr><td><kbd>W A S D</kbd></td><td>рух</td></tr>
-          <tr><td><kbd>Миша</kbd></td><td>огляд і приціл</td></tr>
-          <tr><td><kbd>ЛКМ</kbd></td><td>кинути / стріляти</td></tr>
-          <tr><td><kbd>Space</kbd></td><td>стрибок; Санич — тримай, щоб летіти</td></tr>
-          <tr><td><kbd>Esc</kbd></td><td>пауза</td></tr>
-        </table>
+        <div class="pause-left">
+          <small class="pause-kicker">Гру зупинено</small>
+          <h1>Пауза</h1>
+          <div class="pause-btns">
+            <button class="btn btn-primary play">Продовжити <i>→</i></button>
+            <button class="btn btn-ghost to-menu">Вийти в меню</button>
+          </div>
+        </div>
+        <dl class="pause-keys">
+          <dt>W A S D</dt><dd>Рух</dd>
+          <dt>Миша</dt><dd>Огляд і приціл</dd>
+          <dt>ЛКМ</dt><dd>Кинути / стріляти</dd>
+          <dt>Тримай ЛКМ</dt><dd>Чорний маг — удар ногою</dd>
+          <dt>Space</dt><dd>Стрибок · Воздухан — політ</dd>
+          <dt>Esc</dt><dd>Пауза</dd>
+        </dl>
       </div></div>`;
     parent.appendChild(this.el);
     this.hpNum = this.q('.hp .num');
     this.hpFill = this.q('.hp .fill');
     this.hpGhost = this.q('.hp .ghost');
-    this.scoreRed = this.q('.score .red');
-    this.scoreBlue = this.q('.score .blue');
+    this.scoreRed = this.q('.fscore .red');
+    this.scoreBlue = this.q('.fscore .blue');
     this.stats = this.q('.stats');
     this.feed = this.q('.killfeed');
     this.hitmarker = this.q('.hitmarker');
@@ -77,26 +98,6 @@ export class Hud {
 
   onPlayClick(cb: () => void) {
     this.q('.overlay .play').addEventListener('click', cb);
-  }
-
-  /** Картки вибору персонажа (обличчя з «Потужної Битви»). */
-  setupCharSelect(selected: CharId, onSelect: (id: CharId) => void, which: 'me' | 'opp' = 'me') {
-    const box = this.q(`.overlay .chars.${which}`);
-    const render = (sel: CharId) => {
-      box.innerHTML = CHARACTERS.map(
-        (c) => `<button class="char ${c.id === sel ? 'sel' : ''}" data-id="${c.id}" style="--c:${c.color}">
-          <img src="faces/${c.id}.png" alt=""><b>${c.name}</b><span>${WEAPONS[c.weapon].name}</span></button>`,
-      ).join('');
-    };
-    render(selected);
-    box.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest('.char') as HTMLElement | null;
-      if (!btn) return;
-      e.stopPropagation();
-      const id = btn.dataset.id as CharId;
-      render(id);
-      onSelect(id);
-    });
   }
 
   /** Шкала палива польоту; null — у персонажа немає польоту. */
@@ -142,8 +143,59 @@ export class Hud {
   }
 
   setScore(red: number, blue: number) {
-    this.scoreRed.textContent = `ЗА ${red}`;
-    this.scoreBlue.textContent = `ПРОТИ ${blue}`;
+    this.scoreRed.textContent = String(red);
+    this.scoreBlue.textContent = String(blue);
+  }
+
+  onMenuClick(cb: () => void) {
+    this.q('.overlay .to-menu').addEventListener('click', cb);
+  }
+
+  /** Шкали життя бійців угорі (як у файтингах): твоя команда зліва, суперники справа. */
+  private fRows = new Map<string, { el: HTMLElement; fill: HTMLElement; ghost: HTMLElement; note: HTMLElement; hp: number; alive: boolean; note$: string }>();
+  setupFighters(list: { key: string; name: string; charId: CharId; team: Team; tag: string }[]) {
+    this.fRows.clear();
+    for (const team of ['red', 'blue'] as Team[]) {
+      const side = this.q(`.fighters .fside.${team}`);
+      side.innerHTML = '';
+      list
+        .filter((f) => f.team === team)
+        .forEach((f, i) => {
+          const row = document.createElement('div');
+          row.className = `frow ${i > 0 ? 'small' : ''}`;
+          row.innerHTML = `<div class="fface"><img src="faces/${f.charId}.png" alt=""></div>
+            <div class="fbody"><div class="fname"><b>${f.name}</b><small>${f.tag}</small><em></em></div>
+            <div class="fhp"><div class="ghost"></div><div class="fill"></div></div></div>`;
+          side.appendChild(row);
+          this.fRows.set(f.key, { el: row, fill: row.querySelector('.fill')!, ghost: row.querySelector('.ghost')!, note: row.querySelector('em')!, hp: -1, alive: true, note$: '' });
+        });
+    }
+  }
+  updateFighter(key: string, hp: number, alive: boolean, respawnIn: number) {
+    const r = this.fRows.get(key);
+    if (!r) return;
+    const v = Math.max(0, Math.ceil(hp));
+    if (v !== r.hp) {
+      const pct = `${(v / PLAYER.maxHp) * 100}%`;
+      r.fill.style.width = pct;
+      r.ghost.style.width = pct;
+      r.el.classList.toggle('low', v < 30);
+      if (v < r.hp) {
+        r.el.classList.remove('hit');
+        void r.el.offsetWidth;
+        r.el.classList.add('hit');
+      }
+      r.hp = v;
+    }
+    if (alive !== r.alive) {
+      r.alive = alive;
+      r.el.classList.toggle('dead', !alive);
+    }
+    const note = alive ? '' : `${Math.ceil(Math.max(0, respawnIn))}`;
+    if (note !== r.note$) {
+      r.note$ = note;
+      r.note.textContent = note ? `↻ ${note}` : '';
+    }
   }
 
   setStats(kills: number, deaths: number, fps: number) {

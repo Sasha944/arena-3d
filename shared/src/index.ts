@@ -7,3 +7,4 @@ export * from './maidan';
 export * from './maps';
 export * from './characters';
 export * from './projectile';
+export * from './damage';

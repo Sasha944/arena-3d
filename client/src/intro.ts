@@ -26,7 +26,7 @@ export async function showIntro(): Promise<void> {
     <video class="intro-video" src="${VIDEO_URL}" muted playsinline preload="auto"></video>
     <div class="intro-start">
       <div class="intro-title">ПОТУЖНА РАДА <span>3D</span></div>
-      <button class="intro-play">▶ ПОЧАТИ</button>
+      <button class="intro-play">Почати <i>→</i></button>
     </div>
     <div class="intro-logo">ПОТУЖНА РАДА <span>3D</span></div>
     <div class="intro-skip">Esc — пропустити</div>`;
