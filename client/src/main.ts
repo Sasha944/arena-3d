@@ -18,7 +18,9 @@ if (IS_MOBILE && !MOBILE_ENABLED) {
   document.body.appendChild(el);
 } else {
   // Заставка поверх меню (ставиться першою, щоб меню не мигнуло); гра тим часом вантажиться під нею.
-  void showIntro();
+  // Після тихого перезапуску в безпечному режимі графіки — заставку вдруге не показуємо.
+  if (sessionStorage.getItem('skipIntro')) sessionStorage.removeItem('skipIntro');
+  else void showIntro();
   const game = new Game(root);
   game.start().catch((err) => {
     console.error(err);

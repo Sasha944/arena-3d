@@ -163,10 +163,32 @@ export class Game {
   private tmpD = new THREE.Vector3();
 
   constructor(private root: HTMLElement) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    // Безпечний режим графіки: вмикається сам, якщо на цьому компі вже був білий екран / збій.
+    // Без згладжування, піксель 1:1 і вбудована відеокарта — на ноутбуках з Intel + NVIDIA
+    // саме передача кадру між двома картами дає білий екран.
+    const safe = localStorage.getItem(GPU_SAFE_KEY) === '1';
+    this.gpuSafe = safe;
+    this.renderer = new THREE.WebGLRenderer(safe ? { antialias: false, powerPreference: 'low-power' } : { antialias: true });
+    const cv = this.renderer.domElement;
+    let lostTimer = 0;
+    cv.addEventListener('webglcontextlost', (e) => {
+      // preventDefault — щоб браузер повернув графіку сам; three.js тоді все перезавантажить.
+      e.preventDefault();
+      console.warn('[gpu] WebGL context lost');
+      lostTimer = window.setTimeout(() => this.gpuFailed('context lost'), 2500);
+    });
+    cv.addEventListener('webglcontextrestored', () => {
+      console.info('[gpu] WebGL context restored');
+      clearTimeout(lostTimer);
+    });
+    {
+      const gl = this.renderer.getContext();
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      console.info('[gpu]', safe ? '(safe)' : '', dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    }
     // Площини відсікання — для смерті «попелом».
     this.renderer.localClippingEnabled = true;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_TOUCH ? 1.25 : 1.75));
+    this.renderer.setPixelRatio(safe ? 1 : Math.min(window.devicePixelRatio, IS_TOUCH ? 1.25 : 1.75));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     root.appendChild(this.renderer.domElement);
     this.rig = new CameraRig(window.innerWidth / window.innerHeight);
@@ -303,6 +325,8 @@ export class Game {
 
   /** Новий бій з меню: прибираємо всіх і розставляємо обраних бійців. */
   private startMatch(cfg: MatchConfig) {
+    this.whiteWatch = 10;
+    this.whiteHits = 0;
     this.tutorial?.destroy();
     this.tutorial = null;
     this.cancelCharge(this.player);
@@ -1420,5 +1444,60 @@ export class Game {
     this.hud.update(dt, Math.hypot(p.s.vel.x, p.s.vel.z));
     this.world.update?.(dt, this.rig.camera);
     this.renderer.render(this.scene, this.rig.camera);
+    this.checkWhite(dt);
+  }
+
+  /**
+   * Сторож білого екрана: перші 10 с матчу раз на ~1.5 с читаємо кілька пікселів щойно намальованого кадру.
+   * Небо й площа ніколи не бувають чисто білими по всьому екрану — якщо так кілька разів поспіль,
+   * графіка зламалась: перемикаємось у безпечний режим.
+   */
+  private whiteT = 0;
+  private whiteHits = 0;
+  private px = new Uint8Array(4);
+  /** Скільки ще секунд стежимо (лише на початку матчу — білий екран буває одразу на старті). */
+  private whiteWatch = 0;
+  private checkWhite(dt: number) {
+    if (this.whiteWatch <= 0) return;
+    this.whiteWatch -= dt;
+    this.whiteT += dt;
+    if (this.whiteT < 1.5) return;
+    this.whiteT = 0;
+    const gl = this.renderer.getContext();
+    if (gl.isContextLost()) return;
+    const w = gl.drawingBufferWidth;
+    const h = gl.drawingBufferHeight;
+    let white = 0;
+    const pts = [[0.5, 0.85], [0.2, 0.7], [0.8, 0.7], [0.15, 0.3], [0.85, 0.3], [0.5, 0.15]];
+    for (const [fx, fy] of pts) {
+      gl.readPixels(Math.floor(w * fx!), Math.floor(h * fy!), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.px);
+      if (this.px[0]! >= 250 && this.px[1]! >= 250 && this.px[2]! >= 250) white++;
+    }
+    this.whiteHits = white === pts.length ? this.whiteHits + 1 : 0;
+    if (this.whiteHits >= 3) this.gpuFailed('white frame');
+  }
+
+  private gpuSafe = false;
+  /** Графіка зламалась: перший раз — тихо перезапуск у безпечному режимі; вдруге — картка. */
+  private gpuFailed(why: string) {
+    console.warn('[gpu] failed:', why);
+    if (!this.gpuSafe) {
+      localStorage.setItem(GPU_SAFE_KEY, '1');
+      sessionStorage.setItem('skipIntro', '1');
+      location.reload();
+      return;
+    }
+    if (document.querySelector('.gpu-note')) return;
+    const note = document.createElement('div');
+    note.className = 'overlay gpu-note';
+    note.innerHTML = `<div class="card"><div class="pause-left">
+      <small class="pause-kicker">Графіка</small><h1>Збій відео</h1>
+      <p class="tut-text">Браузер скинув 3D-графіку. Онови сторінку.</p>
+      <div class="pause-btns"><button class="btn btn-primary">Оновити <i>→</i></button></div></div></div>`;
+    note.querySelector('button')!.addEventListener('click', () => location.reload());
+    this.root.appendChild(note);
+    if (this.input.locked) document.exitPointerLock();
   }
 }
+
+const GPU_SAFE_KEY = 'arena.gpuSafe';

@@ -428,5 +428,7 @@ class MenuStage {
   dispose() {
     cancelAnimationFrame(this.raf);
     this.renderer.dispose();
+    // Звільняємо WebGL-контекст одразу: браузер тримає їх обмежено, і зайвий може «вибити» контекст гри.
+    this.renderer.forceContextLoss();
   }
 }
