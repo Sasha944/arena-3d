@@ -1,5 +1,5 @@
 import { Client, type Room } from '@colyseus/sdk';
-import { MSG_INPUT, MSG_LOBBY, MSG_SNAP, MSG_START, MSG_TEAM, NET_PORT, ROOM_NAME, type JoinOptions, type LobbyState, type NetInput, type NetSnapshot, type Team } from '@arena/shared';
+import { MSG_FIRE, MSG_HIT, MSG_IMPACT, MSG_INPUT, MSG_LOBBY, MSG_SHOT, MSG_SNAP, MSG_START, MSG_TEAM, NET_PORT, ROOM_NAME, type JoinOptions, type LobbyState, type NetFire, type NetHit, type NetImpact, type NetInput, type NetShot, type NetSnapshot, type Team } from '@arena/shared';
 
 /** Адреса сервера гри: зі змінної середовища (прод), інакше той самий хост, порт 2567 (розробка). */
 /** Сервер гри в інтернеті (Railway). */
@@ -30,6 +30,9 @@ export class Net {
   /** Склад кімнати й стадія (лобі / бій). */
   lobby: LobbyState | null = null;
   onLobby: ((l: LobbyState) => void) | null = null;
+  /** Події бою від сервера (у порядку приходу): постріли, влучання в стіну, урон. */
+  readonly events: ({ t: 'shot'; m: NetShot } | { t: 'imp'; m: NetImpact } | { t: 'hit'; m: NetHit })[] = [];
+  private fireSeq = 0;
 
   private constructor(room: Room) {
     this.room = room;
@@ -38,6 +41,9 @@ export class Net {
       this.lobby = l;
       this.onLobby?.(l);
     });
+    room.onMessage(MSG_SHOT, (m: NetShot) => this.events.push({ t: 'shot', m }));
+    room.onMessage(MSG_IMPACT, (m: NetImpact) => this.events.push({ t: 'imp', m }));
+    room.onMessage(MSG_HIT, (m: NetHit) => this.events.push({ t: 'hit', m }));
     room.onLeave(() => this.onClose?.());
   }
 
@@ -75,6 +81,13 @@ export class Net {
     let n = 0;
     while (n < this.pending.length && this.pending[n]!.seq <= seq) n++;
     if (n) this.pending.splice(0, n);
+  }
+
+  /** Постріл: звідки й куди; сервер сам вирішує, чи можна, і рахує урон. Повертає номер пострілу. */
+  fire(f: Omit<NetFire, 'seq'>): number {
+    const seq = ++this.fireSeq;
+    this.room.send(MSG_FIRE, { ...f, seq });
+    return seq;
   }
 
   /** Лобі: перейти в команду (разом з господарем — червоні, проти — сині). */

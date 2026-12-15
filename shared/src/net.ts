@@ -71,12 +71,78 @@ export interface NetFighter {
   alive: boolean;
   /** Останній врахований ввід цього гравця. */
   ack: number;
+  /** Вбивства / смерті. */
+  k: number;
+  d: number;
+  /** Номер «життя»: росте з кожним відродженням (клієнт так бачить, що боєць ожив). */
+  life: number;
 }
 
 export interface NetSnapshot {
   /** Номер такту сервера. */
   t: number;
   fighters: NetFighter[];
+  /** Рахунок команд. */
+  score: { red: number; blue: number };
+}
+
+/**
+ * Клієнт → сервер: постріл. Клієнт каже лише, звідки й куди (приціл — його камера);
+ * кулдаун, урон і заряд удару ногою сервер перевіряє й рахує сам.
+ */
+export interface NetFire {
+  /** Звідки вилітає (рука / сопло) — сервер перевіряє, що це біля бійця. */
+  x: number;
+  y: number;
+  z: number;
+  /** Напрям польоту (одиничний вектор). */
+  dx: number;
+  dy: number;
+  dz: number;
+  /** Заряд удару ногою 0..1 (лише Чорний маг); нема — звичайний кидок. */
+  kick?: number;
+  /** Номер пострілу в клієнта (щоб свій снаряд не малювати двічі). */
+  seq: number;
+}
+
+/** Сервер → клієнт: хтось вистрілив — малюємо снаряд. */
+export interface NetShot {
+  id: number;
+  owner: string;
+  seq: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  power: number;
+  size: number;
+  blast?: { radius: number; damage: number };
+}
+
+/** Сервер → клієнт: снаряд кудись врізався (ефекти) — і хто скільки отримав. */
+export interface NetImpact {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+export interface NetHit {
+  victim: string;
+  /** Хто влучив; null — впав з карти. */
+  shooter: string | null;
+  amount: number;
+  hp: number;
+  killed: boolean;
+  /** Напрям удару (для відкидання й ефектів). */
+  dx: number;
+  dz: number;
+  splash: boolean;
 }
 
 /** Повідомлення клієнт → сервер. */
@@ -89,3 +155,9 @@ export const MSG_START = 'start';
 export const MSG_SNAP = 'snap';
 /** Сервер → клієнт: склад кімнати й стадія. */
 export const MSG_LOBBY = 'lobby';
+/** Клієнт → сервер: постріл. */
+export const MSG_FIRE = 'fire';
+/** Сервер → клієнт: снаряд вилетів / врізався / хтось отримав урон. */
+export const MSG_SHOT = 'shot';
+export const MSG_IMPACT = 'imp';
+export const MSG_HIT = 'hit';

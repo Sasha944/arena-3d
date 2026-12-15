@@ -25,6 +25,7 @@ import {
   type ProjectileEvent,
   type LobbyState,
   type NetFighter,
+  type NetHit,
   type Team,
   type Vec3,
   type WeaponDef, DAMAGE } from '@arena/shared';
@@ -74,6 +75,8 @@ interface Actor {
   home?: Vec3;
   /** Онлайн: інший гравець — позицію дає сервер, ми лише малюємо (з невеликою затримкою). */
   remote?: { buf: { at: number; f: NetFighter }[] };
+  /** Онлайн: номер «життя» з сервера (зміна = відродився). */
+  netLife?: number;
 }
 
 /** Пауза між вбивством і фразою вбивці, с. */
@@ -91,6 +94,10 @@ interface LiveProjectile {
   egg?: THREE.Object3D;
   chick?: THREE.Object3D;
   hatched?: boolean;
+  /** Онлайн: лише картинка — урон рахує сервер. id — номер снаряда на сервері (для чужих). */
+  vis?: boolean;
+  netId?: number;
+  wait?: number;
 }
 
 /** Через скільки секунд польоту яйце точно вилупиться (або раніше — поруч із ціллю). */
@@ -511,6 +518,8 @@ export class Game {
       start: () => this.net?.start(),
       leave: () => {
         this.leaveNet();
+        this.menu.joinCode = null;
+        history.replaceState(null, '', location.pathname);
         this.menu.show();
       },
     };
@@ -602,7 +611,9 @@ export class Game {
   /** Обробити знімки з сервера: свого бійця вирівняти й перерахувати наперед, інших — у буфер. */
   private netSync() {
     const net = this.net;
-    if (!net || !net.inbox.length) return;
+    if (!net) return;
+    this.netEvents(net);
+    if (!net.inbox.length) return;
     let changed = false;
     for (const { at, snap } of net.inbox) {
       const seen = new Set<string>();
@@ -628,8 +639,28 @@ export class Game {
         }
       }
     }
+    // Відродження (новий номер «життя») і рахунок — з найсвіжішого знімка.
+    const snap = net.inbox[net.inbox.length - 1]!.snap;
+    for (const f of snap.fighters) {
+      const a = f.id === net.id ? this.player : this.actors.find((o) => o.remote && o.s.id === f.id);
+      if (!a) continue;
+      a.s.kills = f.k;
+      a.s.deaths = f.d;
+      if (f.alive) a.s.hp = f.hp;
+      if (a.netLife === undefined) a.netLife = f.life;
+      else if (f.life !== a.netLife && f.alive) {
+        a.netLife = f.life;
+        this.netRespawn(a, f);
+      }
+    }
+    if (snap.score && (snap.score.red !== this.score.red || snap.score.blue !== this.score.blue)) {
+      this.score = { ...snap.score };
+      this.hud.setScore(this.score.red, this.score.blue);
+      this.world.setVote(this.score.red, this.score.blue);
+    }
+    if (this.player.s.alive) this.hud.setHp(this.player.s.hp);
     // Свій боєць: беремо останній знімок як правду і доганяємо ще не підтверджені натискання.
-    const last = net.inbox[net.inbox.length - 1]!.snap.fighters.find((f) => f.id === net.id);
+    const last = snap.fighters.find((f) => f.id === net.id);
     net.inbox.length = 0;
     if (last) {
       const me = this.player;
@@ -660,6 +691,94 @@ export class Game {
     if (changed) this.refreshNetHud();
   }
 
+  /** Події бою від сервера: чужі постріли, вибухи, урон і смерті. */
+  private netEvents(net: Net) {
+    for (const e of net.events) {
+      if (e.t === 'shot') {
+        const m = e.m;
+        // Свій снаряд уже летить (намалювали в момент пострілу).
+        if (m.owner === net.id) continue;
+        const owner = this.actors.find((o) => o.s.id === m.owner);
+        if (!owner) continue;
+        const w = WEAPONS[getChar(owner.s.charId).weapon];
+        const sp = Math.hypot(m.vx, m.vy, m.vz) || 1;
+        const k = sp / w.speed;
+        const lp = this.spawnProjectile(owner, w, new THREE.Vector3(m.x, m.y, m.z), new THREE.Vector3(m.vx / sp, m.vy / sp, m.vz / sp), m.power, m.size, k, m.blast);
+        // Швидкість — точно як на сервері (там уже враховано рух стрільця).
+        lp.p.vel = { x: m.vx, y: m.vy, z: m.vz };
+        lp.vis = true;
+        lp.netId = m.id;
+        owner.view.shoot(!!m.blast);
+        const vol = this.volumeFor(owner.s.pos);
+        if (w.kind === 'flamingo') this.sfx.rocket(vol);
+        else this.sfx.throwWhoosh(vol);
+      } else if (e.t === 'imp') {
+        const m = e.m;
+        const i = this.projectiles.findIndex((lp) => lp.netId === m.id);
+        if (i < 0) continue;
+        const lp = this.projectiles[i]!;
+        this.onProjectileEvent(lp, { type: 'impact', pos: { x: m.x, y: m.y, z: m.z }, normal: { x: m.nx, y: m.ny, z: m.nz }, target: -1 }, [], true);
+        this.scene.remove(lp.mesh);
+        this.projectiles.splice(i, 1);
+      } else this.netHit(e.m, net);
+    }
+    net.events.length = 0;
+  }
+
+  private netHit(h: NetHit, net: Net) {
+    const victim = h.victim === net.id ? this.player : this.actors.find((o) => o.s.id === h.victim);
+    if (!victim || !victim.s.alive) return;
+    const shooter = h.shooter === null ? null : h.shooter === net.id ? this.player : (this.actors.find((o) => o.s.id === h.shooter) ?? null);
+    const dir = new THREE.Vector3(h.dx, 0, h.dz);
+    if (h.amount > 0) {
+      victim.s.hp = h.hp;
+      victim.view.hit();
+      if (!h.splash) {
+        const chest = this.tmpB.set(victim.s.pos.x, victim.s.pos.y + 1.1, victim.s.pos.z);
+        this.effects.burst(chest, dir.clone().negate(), 10, [TEAM_HEX[victim.s.team], 0xffffff], { speed: 5, spread: 0.9, size: 0.06, life: 0.4 });
+      }
+      if (shooter === this.player) {
+        this.hud.showHit(h.killed);
+        if (h.killed) {
+          if (!getChar(shooter.s.charId).voiceKill) this.sfx.kill();
+        } else this.sfx.hit();
+      }
+      if (victim === this.player) {
+        this.hud.setHp(Math.max(0, h.hp));
+        this.rig.addShake(0.35);
+        this.sfx.hurt();
+      }
+    }
+    if (h.killed) {
+      // Рахунок і K/D прийдуть зі знімком — тут лише смерть, фраза й рядок у стрічці.
+      const score = { ...this.score };
+      const kills = shooter?.s.kills ?? 0;
+      this.kill(victim, shooter, dir);
+      this.score = score;
+      this.hud.setScore(score.red, score.blue);
+      if (shooter) shooter.s.kills = kills;
+    }
+  }
+
+  /** Сервер відродив бійця: ставимо на нове місце й «оживляємо» модель. */
+  private netRespawn(a: Actor, f: NetFighter) {
+    const s = a.s;
+    s.alive = true;
+    s.hp = f.hp;
+    s.respawnIn = 0;
+    s.pos = { x: f.x, y: f.y, z: f.z };
+    s.vel = { x: 0, y: 0, z: 0 };
+    a.prev = { ...s.pos };
+    if (a.remote) a.remote.buf.length = 0;
+    else s.yaw = f.yaw;
+    a.view.respawn();
+    if (a === this.player) {
+      this.hud.setDead(null);
+      this.hud.setHp(f.hp);
+      this.effects.burst(this.tmpA.set(f.x, f.y + 0.1, f.z), this.tmpB.set(0, 1, 0), 24, [TEAM_HEX[s.team], 0xffffff], { speed: 5, spread: 1.2, life: 0.5 });
+    }
+  }
+
   /** Інших гравців малюємо на 100 мс у минулому — між двома знімками, тож рух плавний. */
   private netInterpolate() {
     if (!this.net) return;
@@ -685,8 +804,6 @@ export class Game {
       s.pitch = p.f.pitch + (b.f.pitch - p.f.pitch) * k;
       s.vel = { x: b.f.vx, y: b.f.vy, z: b.f.vz };
       s.grounded = b.f.g;
-      s.alive = b.f.alive;
-      s.hp = b.f.hp;
       a.flying = b.f.fl;
       a.fuel = b.f.fuel;
     }
@@ -829,9 +946,11 @@ export class Game {
       if (a.remote) continue;
 
       if (!s.alive) {
-        movePlayer(s, { forward: 0, right: 0, jump: false, yaw: s.yaw }, dt, this.boxes);
         s.respawnIn -= dt;
-        if (a === this.player) this.hud.setDead(s.respawnIn);
+        if (a === this.player) this.hud.setDead(Math.max(0, s.respawnIn));
+        // Онлайн відроджує сервер (знімок з новим «життям»), не ми.
+        if (this.net) continue;
+        movePlayer(s, { forward: 0, right: 0, jump: false, yaw: s.yaw }, dt, this.boxes);
         if (s.respawnIn <= 0) this.respawn(a);
         continue;
       }
@@ -877,7 +996,7 @@ export class Game {
         input = { forward: on ? this.input.forward : 0, right: on ? this.input.right : 0, jump: on && this.input.jump, yaw: s.yaw };
         // Онлайн: натискання йдуть на сервер, а в себе рахуємо те саме наперед (передбачення).
         if (this.net) this.net.push({ f: input.forward, r: input.right, j: input.jump, yaw: s.yaw, pitch: s.pitch });
-        else if (a.view.kickWindup && a.view.holdKick) this.chargeInput(a, on, dt);
+        if (a.view.kickWindup && a.view.holdKick) this.chargeInput(a, on, dt);
         else if (on && this.input.fireHeld && a.fireCd <= 0) this.fire(a, null);
       }
 
@@ -907,7 +1026,7 @@ export class Game {
           if (ev.landSpeed > 6) this.effects.burst(this.tmpA.set(s.pos.x, s.pos.y + 0.05, s.pos.z), this.tmpB.set(0, 0.3, 0), 8, [0x8a8f99, 0x6a6f78], { speed: 3, spread: 1.4, size: 0.05, life: 0.35 });
         }
       }
-      if (s.pos.y < -10) this.kill(a, null, new THREE.Vector3(0, 1, 0));
+      if (s.pos.y < -10 && !this.net) this.kill(a, null, new THREE.Vector3(0, 1, 0));
     }
 
     this.tickProjectiles(dt);
@@ -1242,13 +1361,20 @@ export class Game {
     const bd = ballisticDir(muzzle, aim, w.speed * speedK, w.gravity);
     const dir = bd ? new THREE.Vector3(bd.x, bd.y, bd.z) : aim.clone().sub(muzzle).normalize().setY(0.7).normalize();
 
+    // Онлайн: постріл рахує сервер; у себе малюємо снаряд одразу, щоб не чекати відповіді.
+    let netSeq = 0;
+    if (this.net && a === this.player) {
+      const kick = blast ? (power * 100 - DAMAGE.eggKickPercent) / (DAMAGE.eggKickMaxPercent - DAMAGE.eggKickPercent) : undefined;
+      netSeq = this.net.fire({ x: muzzle.x, y: muzzle.y, z: muzzle.z, dx: dir.x, dy: dir.y, dz: dir.z, kick });
+    }
     for (let i = 0; i < w.count; i++) {
       const d = dir.clone();
       if (w.count > 1) {
         const off = ((i / (w.count - 1)) * 2 - 1) * THREE.MathUtils.degToRad(w.spread);
         d.applyAxisAngle(new THREE.Vector3(0, 1, 0), off);
       }
-      this.spawnProjectile(a, w, muzzle, d, power, size, speedK, blast);
+      const lp = this.spawnProjectile(a, w, muzzle, d, power, size, speedK, blast);
+      if (netSeq) lp.vis = true;
     }
 
     if (anim) a.view.shoot();
@@ -1313,7 +1439,9 @@ export class Game {
     mesh.scale.setScalar(w.kind === 'flamingo' ? 2 : w.kind === 'egg' ? 3.3 * size : 1.6);
     mesh.position.copy(from);
     this.scene.add(mesh);
-    this.projectiles.push({ p, owner, mesh, prev: { ...p.pos }, lamp: mesh.getObjectByName('lamp') ?? null, egg, chick, hatched: false });
+    const lp: LiveProjectile = { p, owner, mesh, prev: { ...p.pos }, lamp: mesh.getObjectByName('lamp') ?? null, egg, chick, hatched: false };
+    this.projectiles.push(lp);
+    return lp;
   }
 
   /** На змаху вниз — з кінчиків крил легкі хмаринки повітря, що йдуть униз і назад. */
@@ -1344,10 +1472,21 @@ export class Game {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const lp = this.projectiles[i]!;
       lp.prev = { ...lp.p.pos };
+      // Чужий онлайн-снаряд, що вже врізався в нас: ховаємо й чекаємо, що скаже сервер (там і ефект вибуху).
+      if (lp.netId !== undefined && !lp.p.alive) {
+        lp.mesh.visible = false;
+        lp.wait = (lp.wait ?? 0) + dt;
+        if (lp.wait > 1.5) {
+          this.scene.remove(lp.mesh);
+          this.projectiles.splice(i, 1);
+        }
+        continue;
+      }
       const { list, boxes } = this.enemyBoxes(lp.owner);
       const ev = stepProjectile(lp.p, dt, this.boxes, boxes);
       if (ev) this.onProjectileEvent(lp, ev, list);
       this.curProj = null;
+      if (lp.netId !== undefined && !lp.p.alive) continue;
       if (!lp.p.alive) {
         this.scene.remove(lp.mesh);
         this.projectiles.splice(i, 1);
@@ -1355,7 +1494,7 @@ export class Game {
     }
   }
 
-  private onProjectileEvent(lp: LiveProjectile, ev: ProjectileEvent, targets: Actor[]) {
+  private onProjectileEvent(lp: LiveProjectile, ev: ProjectileEvent, targets: Actor[], fromServer = false) {
     const w = WEAPONS[lp.p.kind];
     const pos = new THREE.Vector3(ev.pos.x, ev.pos.y, ev.pos.z);
     const n = new THREE.Vector3(ev.normal.x, ev.normal.y, ev.normal.z);
@@ -1372,13 +1511,16 @@ export class Game {
     const knock = lp.p.blast ? 9 : w.knock;
     const vdir = new THREE.Vector3(lp.p.vel.x, lp.p.vel.y, lp.p.vel.z).normalize();
 
+    // Онлайн: чужий снаряд — ефекти лише за повідомленням сервера; свій — ефекти одразу, урон усе одно від сервера.
+    if (lp.vis && lp.netId !== undefined && !fromServer) return;
+    const dmg = !lp.vis;
     // Пряме влучання.
     this.curProj = lp;
     const direct = ev.target >= 0 ? targets[ev.target] : undefined;
-    if (direct) this.damage(lp.owner, direct, w.damage * scale, vdir, w.knock);
+    if (direct && dmg) this.damage(lp.owner, direct, w.damage * scale, vdir, w.knock);
 
     // Вибух: урон і відкидання спадають від центру; власника лише відкидає (rocket jump).
-    if (blastR > 0) {
+    if (blastR > 0 && dmg) {
       for (const o of this.actors) {
         if (!o.s.alive) continue;
         const chest = this.tmpA.set(o.s.pos.x, o.s.pos.y + 0.9, o.s.pos.z);

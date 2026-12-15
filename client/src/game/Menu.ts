@@ -81,7 +81,7 @@ export class Menu {
     this.renderHub('modes');
   }
 
-  private renderHub(page: 'main' | 'modes' | 'online') {
+  private renderHub(page: 'main' | 'modes' | 'online' | 'online-modes') {
     this.stage?.dispose();
     this.stage = null;
     type Item = { key: string; title: string; sub: string; banner: string; text: string; soon?: boolean };
@@ -89,10 +89,15 @@ export class Menu {
       page === 'main'
         ? [
             { key: 'friendly', title: 'Товариський бій', sub: 'Проти ботів', banner: 'Товариський бій', text: 'Ти і боти — 1 × 1 або 2 × 2. Розминка перед справжньою Радою.' },
-            { key: 'online', title: 'Онлайн', sub: 'Кімната з друзями', banner: 'Онлайн', text: 'Створи кімнату й кинь друзям посилання. До 4 гравців.' },
+            { key: 'online', title: 'Онлайн', sub: 'Кімната з друзями', banner: 'Онлайн', text: 'Створи кімнату й кинь другу її ID — або зайди в чужу. До 4 гравців.' },
             { key: 'learn', title: 'Навчання', sub: 'Що вміють герої', banner: 'Навчання', text: 'Покроково: рух, стрільба й фішки кожного героя.' },
           ]
         : page === 'online'
+          ? [
+              { key: 'create', title: 'Створити', sub: 'Нова', banner: 'Нова кімната', text: 'Обереш режим і героя — отримаєш ID кімнати, який можна одразу скопіювати й кинути другу.' },
+              { key: 'join', title: 'Приєднатися', sub: 'За ID', banner: 'Зайти за ID', text: 'Встав ID кімнати, який тобі кинув друг (або все посилання).' },
+            ]
+          : page === 'online-modes'
           ? [
               { key: '1v1', title: '1 × 1', sub: 'Дуель', banner: 'Онлайн 1 × 1', text: 'Ти проти друга. Якщо ніхто не зайде — проти бота.' },
               { key: '2v2', title: '2 × 2', sub: 'До 4 гравців', banner: 'Онлайн 2 × 2', text: 'Разом з другом проти ботів або одне проти одного. Порожні місця займуть боти.' },
@@ -107,7 +112,7 @@ export class Menu {
         <nav class="hub-side">
           <div class="hub-logo">Потужна Рада <span>3D</span></div>
           <div class="hub-nav">
-            ${page !== 'main' ? `<div class="hub-crumb"><button class="link-back hub-back">← Назад</button>/ ${page === 'online' ? 'Онлайн' : 'Товариський бій'}</div>` : ''}
+            ${page !== 'main' ? `<div class="hub-crumb"><button class="link-back hub-back">← Назад</button>/ ${page === 'online' ? 'Онлайн' : page === 'online-modes' ? 'Онлайн / Нова кімната' : 'Товариський бій'}</div>` : ''}
             ${items
               .map(
                 (it, k) => `<button class="hub-item ${k === 0 ? 'on' : ''}" data-key="${it.key}"><b>${it.title}</b>${it.soon ? '<em class="tag-soon">Скоро</em>' : ''}</button>`,
@@ -119,6 +124,7 @@ export class Menu {
           <div class="hub-pic"><img src="menu-heroes.png" alt=""></div>
           <div class="hub-info">
             <div><h3 class="hub-banner-name"></h3><p class="hub-text"></p></div>
+            <input class="hub-code" placeholder="ID кімнати" spellcheck="false" autocomplete="off" hidden>
             <button class="btn btn-primary hub-go"></button>
           </div>
         </section>
@@ -132,9 +138,29 @@ export class Menu {
       for (const b of this.el.querySelectorAll('.hub-item')) b.classList.toggle('on', (b as HTMLElement).dataset.key === it.key);
       name.textContent = it.banner;
       text.textContent = it.text;
-      go.innerHTML = it.soon ? 'Скоро' : 'Вперед <i>→</i>';
+      go.innerHTML = it.soon ? 'Скоро' : it.key === 'join' ? 'Приєднатися <i>→</i>' : 'Вперед <i>→</i>';
       go.disabled = !!it.soon;
+      code.hidden = it.key !== 'join';
     };
+    const code = this.el.querySelector('.hub-code') as HTMLInputElement;
+    const join = () => {
+      // Приймаємо і сам ID, і все посилання з ?room=.
+      const raw = code.value.trim();
+      const id = (raw.match(/[?&]room=([^&#\s]+)/)?.[1] ?? raw).trim();
+      if (!id) {
+        code.focus();
+        code.classList.remove('shake');
+        void code.offsetWidth;
+        code.classList.add('shake');
+        return;
+      }
+      this.joinCode = id;
+      this.showOnline();
+    };
+    code.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') join();
+    });
     const choose = (it: Item, btn?: HTMLElement) => {
       if (it.soon) {
         if (!btn) return;
@@ -146,7 +172,11 @@ export class Menu {
       if (it.key === 'friendly') this.showModes();
       else if (it.key === 'learn') this.showSelect('1v1', true);
       else if (it.key === 'online') this.renderHub('online');
-      else if (page === 'online') this.showOnline(it.key as MatchMode);
+      else if (it.key === 'create') this.renderHub('online-modes');
+      else if (it.key === 'join') {
+        if (code.value.trim()) join();
+        else code.focus();
+      } else if (page === 'online-modes') this.showOnline(it.key as MatchMode);
       else this.showSelect(it.key as MatchMode);
     };
     for (const b of this.el.querySelectorAll<HTMLElement>('.hub-item')) {
@@ -158,7 +188,7 @@ export class Menu {
       });
     }
     go.addEventListener('click', () => choose(cur));
-    this.el.querySelector('.hub-back')?.addEventListener('click', () => this.showMain());
+    this.el.querySelector('.hub-back')?.addEventListener('click', () => (page === 'online-modes' ? this.renderHub('online') : this.showMain()));
     focus(cur);
   }
 
@@ -177,7 +207,7 @@ export class Menu {
         <button class="link-back menu-back">← Вийти з кімнати</button>
         <div class="sel-head">
           <div class="sel-role"><i>Онлайн</i></div>
-          <div class="sel-name small">Кімната <span class="lobby-code">${api.code}</span></div>
+          <div class="sel-name small">ID кімнати: <span class="lobby-code">${api.code}</span></div>
           <div class="sel-weapon lobby-status">Підключаємось…</div>
         </div>
         <div class="sel-bottom lobby-bottom">
@@ -232,6 +262,7 @@ export class Menu {
       side = `<button class="btn btn-ghost" data-l="side" data-team="${other}"${freeIn(other) ? '' : ' disabled'}>${label}</button>`;
     }
     actions.innerHTML = `
+      <button class="btn btn-ghost" data-l="copyid">Скопіювати ID</button>
       <button class="btn btn-ghost" data-l="copy">Скопіювати посилання</button>
       ${side}
       ${isHost ? `<button class="btn btn-primary" data-l="start">Почати <i>→</i></button>` : `<button class="btn btn-primary" disabled>Чекаємо, поки ${host?.name ?? 'господар'} почне</button>`}`;
@@ -240,6 +271,13 @@ export class Menu {
       void navigator.clipboard?.writeText(api.link).then(
         () => (b.textContent = 'Скопійовано ✓'),
         () => (b.textContent = api.link),
+      );
+    });
+    actions.querySelector('[data-l="copyid"]')!.addEventListener('click', (e) => {
+      const b = e.currentTarget as HTMLElement;
+      void navigator.clipboard?.writeText(api.code).then(
+        () => (b.textContent = 'ID скопійовано ✓'),
+        () => (b.textContent = api.code),
       );
     });
     actions.querySelector('[data-l="side"]')?.addEventListener('click', (e) => api.team((e.currentTarget as HTMLElement).dataset.team as Team));
@@ -321,7 +359,7 @@ export class Menu {
       </div>
       <div class="sel-swaps"></div>`;
     this.el.querySelector('.menu-back')!.addEventListener('click', () =>
-      this.online && !this.joinCode ? this.renderHub('online') : this.learn ? this.showMain() : this.showModes(),
+      this.online ? (this.joinCode ? ((this.joinCode = null), this.renderHub('online')) : this.renderHub('online-modes')) : this.learn ? this.showMain() : this.showModes(),
     );
     // Клік по обличчю — лише переглянути бійця (у слоті, який обираєш); фіксує кнопка «Підтвердити».
     this.el.querySelector('.sel-grid')!.addEventListener('click', (e) => {

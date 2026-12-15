@@ -378,3 +378,6 @@ html, body, canvas { touch-action: none; -webkit-touch-callout: none; -webkit-ta
 .lobby-bottom { justify-content: flex-end; }
 .lobby-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
 .lobby-code { text-transform: none; user-select: text; }
+.hub-code { width: 100%; max-width: 260px; margin: 0; padding: 14px 16px; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.16); border-radius: 10px; color: #fff; font: 700 16px 'Manrope', system-ui, sans-serif; letter-spacing: .04em; outline: none; }
+.hub-code:focus { border-color: #ffd54a; }
+.hub-code.shake { animation: m-shake .35s; }
