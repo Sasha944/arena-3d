@@ -2,11 +2,16 @@ import { Client, type Room } from '@colyseus/sdk';
 import { MSG_INPUT, MSG_LOBBY, MSG_SNAP, MSG_START, MSG_TEAM, NET_PORT, ROOM_NAME, type JoinOptions, type LobbyState, type NetInput, type NetSnapshot, type Team } from '@arena/shared';
 
 /** Адреса сервера гри: зі змінної середовища (прод), інакше той самий хост, порт 2567 (розробка). */
+/** Сервер гри в інтернеті (Railway). */
+const PROD_SERVER = 'wss://arenaclient-production-a62947bd.up.railway.app';
+
 export function serverUrl() {
   const env = import.meta.env.VITE_GAME_SERVER as string | undefined;
   if (env) return env;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${location.hostname}:${NET_PORT}`;
+  // Локально (npm run dev / по Wi‑Fi) — свій сервер на цьому ж компі; на сайті — сервер на Railway.
+  const local = location.hostname === 'localhost' || /^(127\.|192\.168\.|10\.)/.test(location.hostname);
+  if (!local) return PROD_SERVER;
+  return `ws://${location.hostname}:${NET_PORT}`;
 }
 
 /**
