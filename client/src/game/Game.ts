@@ -300,12 +300,6 @@ export class Game {
     }, (id, mode) => {
       void this.startOnline(id, mode, this.menu.joinCode ?? undefined);
     });
-    // Прийшли за посиланням-запрошенням: одразу пропонуємо зайти в кімнату.
-    const code = new URLSearchParams(location.search).get('room');
-    if (code) {
-      this.menu.joinCode = code;
-      this.menu.showOnline();
-    }
   }
 
   async start() {
@@ -320,6 +314,12 @@ export class Game {
         console.info(`[models] ${c.name}: ${r ? r.url : 'блокова модель'}`);
       }),
     );
+    // Прийшли за посиланням-запрошенням: пропонуємо зайти в кімнату — вже коли моделі героїв завантажені.
+    const code = new URLSearchParams(location.search).get('room');
+    if (code) {
+      this.menu.joinCode = code;
+      this.menu.showOnline();
+    }
 
     // Снаряд Володаря Жовтків: яйце, з якого вилуплюється сердита пташка.
     const [eggG, chickG, flamG] = await Promise.all([loadGlb('models/egg.glb'), loadGlb('models/chick.glb'), loadGlb('models/flamingo.glb')]);
