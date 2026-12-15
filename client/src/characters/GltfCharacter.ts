@@ -170,6 +170,8 @@ function keyAt<T extends { t: number }>(keys: T[], t: number): [T, T, number] {
 export class GltfCharacter implements CharacterView {
   readonly root = new THREE.Group();
   readonly visualHeight: number;
+  readonly hitHeight: number;
+  readonly hitRadius: number;
   /** Нахили/гойдання всього персонажа в просторі персонажа. */
   private tilt = new THREE.Group();
   private inner: THREE.Object3D;
@@ -227,6 +229,9 @@ export class GltfCharacter implements CharacterView {
     this.kickWindup = this.cfg.kickDur ? this.cfg.kickDur * KICK_RELEASE : undefined;
     this.kickStrike = this.cfg.kickDur ? this.cfg.kickDur * KICK_STRIKE : undefined;
     this.visualHeight = this.cfg.height ?? PLAYER.height;
+    // Голова має «влучатися» по всій висоті моделі (разом із левітацією).
+    this.hitHeight = this.visualHeight * 0.96 + (this.cfg.hover?.height ?? 0);
+    this.hitRadius = PLAYER.radius * (this.cfg.width ?? 1);
     this.model = cloneSkinned(gltf.scene);
     this.inner = new THREE.Group();
     this.inner.add(this.model);

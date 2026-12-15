@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@arena/shared": "0.1.0",
+    "@colyseus/sdk": "^0.18.10",
     "three": "^0.187.0"
   },
   "devDependencies": {

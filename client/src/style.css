@@ -351,3 +351,30 @@ html, body, canvas { touch-action: none; -webkit-touch-callout: none; -webkit-ta
 .gpu-diag { position: fixed; left: 8px; bottom: 8px; z-index: 3000; max-width: 70vw; padding: 10px 12px; background: rgba(0,0,0,.85); color: #9f9; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; pointer-events: auto; }
 .boot-fail { z-index: 5000; display: flex; flex-direction: column; gap: 28px; }
 .boot-err { max-width: min(900px, 90vw); max-height: 30vh; overflow: auto; padding: 12px 14px; background: rgba(0,0,0,.6); color: rgba(255,255,255,.55); font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; user-select: text; }
+
+/* Онлайн: плашка кімнати */
+.net-chip { position: fixed; z-index: 30; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 14px; padding: 10px 12px 10px 18px;
+  background: rgba(11,13,20,.82); backdrop-filter: blur(8px); border-radius: 4px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.1); font-family: 'Manrope', system-ui, sans-serif; }
+.net-chip small { font: 700 10px 'Manrope', system-ui, sans-serif; letter-spacing: .18em; text-transform: uppercase; color: #ffd54a; }
+.net-chip b { font: 700 14px 'Unbounded', system-ui, sans-serif; letter-spacing: .02em; }
+.net-chip .btn { height: 36px; padding: 0 14px; font-size: 11px; }
+.net-chip.error { box-shadow: inset 0 0 0 1px #ff6b5a; }
+.net-chip.error small { color: #ff6b5a; }
+
+/* Онлайн: екран кімнати */
+.lobby { z-index: 40; }
+.lobby .lobby-code { font-size: clamp(34px, 4.6vw, 64px); letter-spacing: .02em; text-transform: none; user-select: text; }
+.lobby .pause-btns { width: 300px; }
+
+/* Онлайн: лобі */
+.lobby-tag { position: absolute; transform: translate(-50%, 6px); display: flex; flex-direction: column; align-items: center; gap: 2px; pointer-events: none; white-space: nowrap; font-family: 'Manrope', system-ui, sans-serif; }
+.lobby-tag b { font: 700 15px 'Unbounded', system-ui, sans-serif; letter-spacing: .02em; }
+.lobby-tag small { font: 700 10px 'Manrope', system-ui, sans-serif; letter-spacing: .16em; text-transform: uppercase; color: rgba(255,255,255,.55); }
+.lobby-tag.red small { color: #ff7a7a; }
+.lobby-tag.blue small { color: #7aa5ff; }
+.lobby-tag.wait b { color: rgba(255,255,255,.4); animation: lobbyWait 1.6s ease-in-out infinite; }
+@keyframes lobbyWait { 50% { opacity: .45; } }
+.lobby-status.error { color: #ff6b5a; }
+.lobby-bottom { justify-content: flex-end; }
+.lobby-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+.lobby-code { text-transform: none; user-select: text; }

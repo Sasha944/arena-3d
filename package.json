@@ -3,13 +3,21 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "workspaces": ["shared", "client"],
+  "workspaces": [
+    "shared",
+    "client",
+    "server"
+  ],
   "scripts": {
     "dev": "npm run dev -w @arena/client",
     "build": "npm run build -w @arena/client",
-    "typecheck": "npm run typecheck -w @arena/shared && npm run typecheck -w @arena/client"
+    "typecheck": "npm run typecheck -w @arena/shared && npm run typecheck -w @arena/client && npm run typecheck -w @arena/server",
+    "server": "npm run dev -w @arena/server"
   },
   "devDependencies": {
     "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

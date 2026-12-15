@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CHARACTERS, WEAPONS, getChar, type CharId, type Team } from '@arena/shared';
+import { CHARACTERS, WEAPONS, getChar, type CharId, type LobbyState, type Team } from '@arena/shared';
 import type { AnimInput, CharacterView } from '../characters/CharacterView';
 
 export type MatchMode = '1v1' | '2v2';
@@ -18,6 +18,15 @@ interface Slot {
   /** Гравець (інакше — бот). */
   human: boolean;
   id: CharId;
+}
+
+/** Що лобі вміє робити (дає гра). */
+export interface LobbyApi {
+  code: string;
+  link: string;
+  team: (t: Team) => void;
+  start: () => void;
+  leave: () => void;
 }
 
 /** Герої, яких уже можна обрати (решта — «Скоро», поки немає нормальних 3D-моделей). */
@@ -41,6 +50,7 @@ export class Menu {
     private makeView: (id: CharId, team: Team) => CharacterView,
     private onStart: (cfg: MatchConfig) => void,
     private onTutorial: (id: CharId) => void,
+    private onOnline: (id: CharId, mode: MatchMode | null) => void,
   ) {
     this.el = document.createElement('div');
     this.el.className = 'menu';
@@ -56,6 +66,7 @@ export class Menu {
     this.showMain();
   }
   hide() {
+    this.lobbyApi = null;
     this.el.style.display = 'none';
     this.stage?.dispose();
     this.stage = null;
@@ -70,7 +81,7 @@ export class Menu {
     this.renderHub('modes');
   }
 
-  private renderHub(page: 'main' | 'modes') {
+  private renderHub(page: 'main' | 'modes' | 'online') {
     this.stage?.dispose();
     this.stage = null;
     type Item = { key: string; title: string; sub: string; banner: string; text: string; soon?: boolean };
@@ -78,20 +89,25 @@ export class Menu {
       page === 'main'
         ? [
             { key: 'friendly', title: 'Товариський бій', sub: 'Проти ботів', banner: 'Товариський бій', text: 'Ти і боти — 1 × 1 або 2 × 2. Розминка перед справжньою Радою.' },
-            { key: 'online', title: 'Онлайн', sub: 'Живі гравці', banner: 'Онлайн-бої', text: 'Бої з живими гравцями. Уже готуємо.', soon: true },
+            { key: 'online', title: 'Онлайн', sub: 'Кімната з друзями', banner: 'Онлайн', text: 'Створи кімнату й кинь друзям посилання. До 4 гравців.' },
             { key: 'learn', title: 'Навчання', sub: 'Що вміють герої', banner: 'Навчання', text: 'Покроково: рух, стрільба й фішки кожного героя.' },
           ]
-        : [
-            { key: '1v1', title: '1 × 1', sub: 'Ти проти бота', banner: 'Дуель 1 × 1', text: 'Один на один із ботом. Хто потужніший — той і правий.' },
-            { key: '2v2', title: '2 × 2', sub: 'З союзником', banner: 'Командний бій 2 × 2', text: 'Ти і бот-союзник проти двох ботів.' },
-          ];
+        : page === 'online'
+          ? [
+              { key: '1v1', title: '1 × 1', sub: 'Дуель', banner: 'Онлайн 1 × 1', text: 'Ти проти друга. Якщо ніхто не зайде — проти бота.' },
+              { key: '2v2', title: '2 × 2', sub: 'До 4 гравців', banner: 'Онлайн 2 × 2', text: 'Разом з другом проти ботів або одне проти одного. Порожні місця займуть боти.' },
+            ]
+          : [
+              { key: '1v1', title: '1 × 1', sub: 'Ти проти бота', banner: 'Дуель 1 × 1', text: 'Один на один із ботом. Хто потужніший — той і правий.' },
+              { key: '2v2', title: '2 × 2', sub: 'З союзником', banner: 'Командний бій 2 × 2', text: 'Ти і бот-союзник проти двох ботів.' },
+            ];
     this.el.innerHTML = `
       <div class="menu-bg"></div>
       <div class="hub">
         <nav class="hub-side">
           <div class="hub-logo">Потужна Рада <span>3D</span></div>
           <div class="hub-nav">
-            ${page === 'modes' ? '<div class="hub-crumb"><button class="link-back hub-back">← Назад</button>/ Товариський бій</div>' : ''}
+            ${page !== 'main' ? `<div class="hub-crumb"><button class="link-back hub-back">← Назад</button>/ ${page === 'online' ? 'Онлайн' : 'Товариський бій'}</div>` : ''}
             ${items
               .map(
                 (it, k) => `<button class="hub-item ${k === 0 ? 'on' : ''}" data-key="${it.key}"><b>${it.title}</b>${it.soon ? '<em class="tag-soon">Скоро</em>' : ''}</button>`,
@@ -129,6 +145,8 @@ export class Menu {
       }
       if (it.key === 'friendly') this.showModes();
       else if (it.key === 'learn') this.showSelect('1v1', true);
+      else if (it.key === 'online') this.renderHub('online');
+      else if (page === 'online') this.showOnline(it.key as MatchMode);
       else this.showSelect(it.key as MatchMode);
     };
     for (const b of this.el.querySelectorAll<HTMLElement>('.hub-item')) {
@@ -144,16 +162,125 @@ export class Menu {
     focus(cur);
   }
 
+  // ---------- Онлайн-лобі ----------
+  private lobbyApi: LobbyApi | null = null;
+
+  /** Лобі кімнати: як вибір бійців — герої на подіумах, у порожніх місцях «Очікування…». */
+  showLobby(api: LobbyApi) {
+    this.lobbyApi = api;
+    this.el.style.display = '';
+    this.stage?.dispose();
+    this.el.innerHTML = `
+      <div class="menu-bg"></div>
+      <canvas class="sel-stage"></canvas>
+      <div class="sel lobby-screen">
+        <button class="link-back menu-back">← Вийти з кімнати</button>
+        <div class="sel-head">
+          <div class="sel-role"><i>Онлайн</i></div>
+          <div class="sel-name small">Кімната <span class="lobby-code">${api.code}</span></div>
+          <div class="sel-weapon lobby-status">Підключаємось…</div>
+        </div>
+        <div class="sel-bottom lobby-bottom">
+          <div class="sel-actions lobby-actions"></div>
+        </div>
+      </div>
+      <div class="sel-swaps"></div>`;
+    this.stage = new MenuStage(this.el.querySelector('.sel-stage') as HTMLCanvasElement, this.makeView);
+    this.el.querySelector('.menu-back')!.addEventListener('click', () => api.leave());
+  }
+
+  /** Новий склад кімнати від сервера. */
+  updateLobby(l: LobbyState, me: string) {
+    const api = this.lobbyApi;
+    if (!api || !this.stage) return;
+    const mine = l.slots.findIndex((x) => x.id === me);
+    this.stage.setSlots(
+      l.slots.map((x) => ({ team: x.team, id: x.charId ?? 'sanych', show: !!x.charId })),
+      mine,
+    );
+    const host = l.slots.find((x) => x.id === l.host);
+    const isHost = l.host === me;
+    const empty = l.slots.filter((x) => !x.id).length;
+    const mode = l.mode === '2v2' ? '2 × 2' : '1 × 1';
+    this.el.querySelector('.sel-role')!.innerHTML = `<i>Онлайн · ${mode}</i>`;
+    const status = this.el.querySelector('.lobby-status')!;
+    status.textContent = empty
+      ? `Очікування гравців… Вільних місць: ${empty}${isHost ? ' — або починай, їх займуть боти' : ''}`
+      : 'Усі на місцях';
+
+    // Підписи під кожним місцем.
+    const swaps = this.el.querySelector('.sel-swaps')!;
+    this.stage.anchors.clear();
+    swaps.innerHTML = '';
+    l.slots.forEach((x, i) => {
+      const el = document.createElement('div');
+      el.className = `lobby-tag ${x.team}${x.id ? '' : ' wait'}`;
+      const tags = [x.id === me ? 'Ти' : '', x.id === l.host ? 'Господар' : '', x.bot ? 'Бот' : ''].filter(Boolean).join(' · ');
+      el.innerHTML = x.id ? `<b>${x.name}</b><small>${tags || (x.team === 'red' ? 'Червоні' : 'Сині')}</small>` : '<b>Очікування…</b><small>вільне місце</small>';
+      swaps.appendChild(el);
+      this.stage!.anchors.set(i, el);
+    });
+
+    // Кнопки: посилання; вибір сторони (2×2, не господар); «Почати» (господар).
+    const actions = this.el.querySelector('.lobby-actions')!;
+    const meSlot = l.slots[mine];
+    const freeIn = (t: Team) => l.slots.some((x) => x.team === t && !x.id);
+    let side = '';
+    if (l.mode === '2v2' && !isHost && meSlot && host) {
+      const other: Team = meSlot.team === 'red' ? 'blue' : 'red';
+      const label = other === host.team ? `Грати разом з ${host.name}` : `Грати проти ${host.name}`;
+      side = `<button class="btn btn-ghost" data-l="side" data-team="${other}"${freeIn(other) ? '' : ' disabled'}>${label}</button>`;
+    }
+    actions.innerHTML = `
+      <button class="btn btn-ghost" data-l="copy">Скопіювати посилання</button>
+      ${side}
+      ${isHost ? `<button class="btn btn-primary" data-l="start">Почати <i>→</i></button>` : `<button class="btn btn-primary" disabled>Чекаємо, поки ${host?.name ?? 'господар'} почне</button>`}`;
+    actions.querySelector('[data-l="copy"]')!.addEventListener('click', (e) => {
+      const b = e.currentTarget as HTMLElement;
+      void navigator.clipboard?.writeText(api.link).then(
+        () => (b.textContent = 'Скопійовано ✓'),
+        () => (b.textContent = api.link),
+      );
+    });
+    actions.querySelector('[data-l="side"]')?.addEventListener('click', (e) => api.team((e.currentTarget as HTMLElement).dataset.team as Team));
+    actions.querySelector('[data-l="start"]')?.addEventListener('click', () => api.start());
+  }
+
+  /** Не вдалося підключитися — показуємо причину й кнопку «Назад». */
+  lobbyError(text: string) {
+    const st = this.el.querySelector('.lobby-status');
+    if (st) {
+      st.textContent = text;
+      st.classList.add('error');
+    }
+    const actions = this.el.querySelector('.lobby-actions');
+    if (actions) actions.innerHTML = '';
+  }
+
   // ---------- Вибір бійців ----------
   /** Хто вже підтверджений; active — слот, який зараз обираємо (-1 — усі обрані). */
   private confirmed: boolean[] = [];
 
   /** Навчання: обираєш лише себе, далі — «Почати навчання». */
   private learn = false;
+  /** Онлайн: як навчання — обираєш лише себе. */
+  private online = false;
+  /** Код кімнати з посилання (?room=…), якщо прийшли по запрошенню. */
+  joinCode: string | null = null;
+
+  /** Онлайн-кімната: вибір героя, далі «В онлайн». */
+  showOnline(mode: MatchMode | null = null) {
+    this.showSelect('1v1', true);
+    this.online = true;
+    this.onlineMode = mode;
+    this.renderSlots();
+  }
+  private onlineMode: MatchMode | null = null;
 
   private showSelect(mode: MatchMode, learn = false) {
     this.mode = mode;
     this.learn = learn;
+    this.online = false;
     const ids = PLAYABLE;
     const pick = (i: number) => ids[i % ids.length]!;
     this.slots = learn
@@ -193,7 +320,9 @@ export class Menu {
         </div>
       </div>
       <div class="sel-swaps"></div>`;
-    this.el.querySelector('.menu-back')!.addEventListener('click', () => (this.learn ? this.showMain() : this.showModes()));
+    this.el.querySelector('.menu-back')!.addEventListener('click', () =>
+      this.online && !this.joinCode ? this.renderHub('online') : this.learn ? this.showMain() : this.showModes(),
+    );
     // Клік по обличчю — лише переглянути бійця (у слоті, який обираєш); фіксує кнопка «Підтвердити».
     this.el.querySelector('.sel-grid')!.addEventListener('click', (e) => {
       const t = (e.target as HTMLElement).closest('.sel-tile') as HTMLElement | null;
@@ -211,6 +340,10 @@ export class Menu {
         this.confirmed = this.slots.map(() => false);
         this.active = 0;
       } else if (b.dataset.act === 'go') {
+        if (this.online) {
+          this.onOnline(this.slots[0]!.id, this.onlineMode);
+          return;
+        }
         if (this.learn) {
           this.onTutorial(this.slots[0]!.id);
           return;
@@ -262,18 +395,22 @@ export class Menu {
     if (act >= 0) {
       const s = this.slots[act]!;
       const c = getChar(s.id);
-      const who = this.learn ? 'Навчання · обери героя' : s.human ? 'Твій боєць' : s.team === 'red' ? 'Союзник' : this.mode === '2v2' ? `Суперник ${s.label.slice(-1)}` : 'Суперник';
+      const who = this.online ? 'Онлайн · обери героя' : this.learn ? 'Навчання · обери героя' : s.human ? 'Твій боєць' : s.team === 'red' ? 'Союзник' : this.mode === '2v2' ? `Суперник ${s.label.slice(-1)}` : 'Суперник';
       role.innerHTML = `<span class="${s.team}">${who}</span>`;
       name.textContent = c.name;
       weapon.textContent = c.subtitle ?? WEAPONS[c.weapon].name;
       actions.innerHTML = `<button class="btn btn-primary" data-act="ok">Вперед <i>→</i></button>`;
     } else {
       const names = (team: Team) => this.slots.filter((s) => s.team === team).map((s) => getChar(s.id).name).join(' + ');
-      role.innerHTML = this.learn ? '<i>Навчання</i>' : '<i>Готово</i>';
+      role.innerHTML = this.online ? '<i>Онлайн</i>' : this.learn ? '<i>Навчання</i>' : '<i>Готово</i>';
       name.innerHTML = this.learn ? names('red') : `${names('red')}<span class="vs">vs</span>${names('blue')}`;
       name.classList.toggle('small', !this.learn);
-      weapon.textContent = this.learn ? 'Покрокові підказки: рух, стрільба, фішки героя' : '';
-      actions.innerHTML = `<button class="btn btn-primary" data-act="go">${this.learn ? 'Почати навчання' : 'В бій'} <i>→</i></button>`;
+      weapon.textContent = this.online
+        ? (this.joinCode ? `Заходиш у кімнату ${this.joinCode}` : `Створиш кімнату ${this.onlineMode === '2v2' ? '2 × 2' : '1 × 1'} — посилання кинеш друзям`)
+        : this.learn
+          ? 'Покрокові підказки: рух, стрільба, фішки героя'
+          : '';
+      actions.innerHTML = `<button class="btn btn-primary" data-act="go">${this.online ? (this.joinCode ? 'Зайти в кімнату' : 'Створити кімнату') : this.learn ? 'Почати навчання' : 'В бій'} <i>→</i></button>`;
     }
     // Під кожним бійцем — своя кнопка «Поміняти» (лише коли всі обрані).
     const swaps = this.el.querySelector('.sel-swaps')!;
@@ -347,8 +484,10 @@ class MenuStage {
     return { x, z, side };
   }
 
+  private lastSlots: { team: Team; id: CharId; show: boolean }[] = [];
   setSlots(slots: { team: Team; id: CharId; show: boolean }[], active: number) {
     this.active = active;
+    this.lastSlots = slots;
     slots.forEach((s, i) => {
       let v = this.views.find((w) => w.slot === i);
       if (v && (v.id !== s.id || !s.show)) {
@@ -408,11 +547,13 @@ class MenuStage {
     // Кнопки «Поміняти» тримаємо під ногами відповідних бійців.
     for (const [slot, el] of this.anchors) {
       const v = this.views.find((x) => x.slot === slot);
-      if (!v) {
+      // Порожнє місце (лобі) — підпис там, де стояв би боєць.
+      if (!v && !this.lastSlots[slot]) {
         el.style.display = 'none';
         continue;
       }
-      const p = v.view.root.getWorldPosition(new THREE.Vector3());
+      const at = v ? null : this.place(slot, this.lastSlots);
+      const p = v ? v.view.root.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3(at!.x, 0, at!.z);
       p.y -= 0.35;
       p.project(this.camera);
       el.style.display = '';

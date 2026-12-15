@@ -20,6 +20,9 @@ export interface AnimInput {
 export interface CharacterView {
   /** Видимий зріст моделі, м (якщо відрізняється від стандартних 1.8). Камера відсувається пропорційно. */
   readonly visualHeight?: number;
+  /** Висота й ширина «тіла» для влучань (модель вища за стандартні 1.8 м). */
+  readonly hitHeight?: number;
+  readonly hitRadius?: number;
   readonly root: THREE.Object3D;
   update(dt: number, a: AnimInput): void;
   /** kick — кидок «з ноги» (якщо персонаж уміє). */

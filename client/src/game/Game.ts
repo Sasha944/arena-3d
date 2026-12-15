@@ -7,6 +7,7 @@ import {
   FLY,
   RESPAWN_DELAY,
   TICK_DT,
+  stepFighter,
   WEAPONS,
   ballisticDir,
   forwardFromYaw,
@@ -22,6 +23,8 @@ import {
   type PlayerState,
   type Projectile,
   type ProjectileEvent,
+  type LobbyState,
+  type NetFighter,
   type Team,
   type Vec3,
   type WeaponDef, DAMAGE } from '@arena/shared';
@@ -33,6 +36,7 @@ import { makeItem } from '../characters/items';
 import { loadFirst, loadGlb } from '../characters/loadModel';
 import { Menu, type MatchConfig } from './Menu';
 import { Tutorial } from './Tutorial';
+import { Net } from './Net';
 import { Sfx } from './Audio';
 import { BotBrain } from './Bot';
 import { CameraRig } from './CameraRig';
@@ -68,6 +72,8 @@ interface Actor {
   dummy?: boolean;
   /** Фіксована точка появи (навчання). */
   home?: Vec3;
+  /** Онлайн: інший гравець — позицію дає сервер, ми лише малюємо (з невеликою затримкою). */
+  remote?: { buf: { at: number; f: NetFighter }[] };
 }
 
 /** Пауза між вбивством і фразою вбивці, с. */
@@ -97,6 +103,15 @@ const CHARGE_START = 0.22;
 const HATCH_NEAR = 4.5;
 
 /** Моделі-снаряди з Tripo: копія сцени, приведена до розміру, низ — по центру, без «металу». */
+/** Крила фламінго (у координатах моделі): плече, кінчик, висота осі змаху. */
+const FLAP_SHOULDER = 0.12;
+const FLAP_TIP = 0.42;
+const FLAP_PIVOT_Y = 0.55;
+const FLAP_HZ = 4.5;
+
+/** На скільки в минуле малюємо інших гравців онлайн (2 знімки при 20/с). */
+const NET_DELAY_MS = 100;
+
 function propModel(gltf: { scene: THREE.Object3D }, size: number) {
   const o = gltf.scene.clone(true);
   const b = new THREE.Box3().setFromObject(o);
@@ -143,6 +158,8 @@ export class Game {
   private playing = false;
   private play: () => void = () => {};
   private tutorial: Tutorial | null = null;
+  private net: Net | null = null;
+  private netChip: HTMLDivElement | null = null;
   /** Снаряд, чий урон зараз рахуємо (для навчання). */
   private curProj: LiveProjectile | null = null;
   private tutCounted = new WeakSet<LiveProjectile>();
@@ -160,6 +177,10 @@ export class Game {
   private eggModel: THREE.Group | null = null;
   private chickModel: THREE.Group | null = null;
   private flamingoModel: THREE.Group | null = null;
+  /** Кут змаху крил фламінго (рад), спільний для всіх у польоті. */
+  private flapU = { value: 0 };
+  private flapT = 0;
+  private flapPrev = 0;
   private tmpD = new THREE.Vector3();
 
   constructor(private root: HTMLElement) {
@@ -276,7 +297,15 @@ export class Game {
       play();
     }, (id) => {
       this.startTutorial(id);
+    }, (id, mode) => {
+      void this.startOnline(id, mode, this.menu.joinCode ?? undefined);
     });
+    // Прийшли за посиланням-запрошенням: одразу пропонуємо зайти в кімнату.
+    const code = new URLSearchParams(location.search).get('room');
+    if (code) {
+      this.menu.joinCode = code;
+      this.menu.showOnline();
+    }
   }
 
   async start() {
@@ -304,6 +333,30 @@ export class Game {
         if (!(m as THREE.Mesh).isMesh || !mat?.isMeshStandardMaterial) return;
         mat.color.set(0xff5cb4);
         mat.emissive.set(0xff4fae).multiplyScalar(0.8);
+        // Махає крилами: усе, що далі від тіла по X, повертається навколо «плеча».
+        // Кут спільний для всіх фламінго (одна uniform) — рахується в tickProjectiles.
+        mat.onBeforeCompile = (sh) => {
+          sh.uniforms.uFlap = this.flapU;
+          sh.vertexShader = sh.vertexShader
+            .replace('#include <common>', '#include <common>\nuniform float uFlap;')
+            .replace(
+              '#include <begin_vertex>',
+              `#include <begin_vertex>
+              {
+                float ax = abs(transformed.x);
+                float w = smoothstep(${FLAP_SHOULDER.toFixed(3)}, ${FLAP_TIP.toFixed(3)}, ax);
+                if (w > 0.0) {
+                  float sx = sign(transformed.x);
+                  float a = uFlap * w * sx;
+                  vec2 piv = vec2(sx * ${FLAP_SHOULDER.toFixed(3)}, ${FLAP_PIVOT_Y.toFixed(3)});
+                  vec2 d = transformed.xy - piv;
+                  float c = cos(a), sn = sin(a);
+                  transformed.xy = piv + vec2(d.x * c - d.y * sn, d.x * sn + d.y * c);
+                }
+              }`,
+            );
+        };
+        mat.customProgramCacheKey = () => 'flamingo-flap';
       });
     }
     if (eggG) {
@@ -352,7 +405,8 @@ export class Game {
   }
 
   /** Новий бій з меню: прибираємо всіх і розставляємо обраних бійців. */
-  private startMatch(cfg: MatchConfig) {
+  private startMatch(cfg: MatchConfig, opts: { keepNet?: boolean; team?: Team } = {}) {
+    if (!opts.keepNet) this.leaveNet();
     this.whiteWatch = 10;
     this.whiteHits = 0;
     this.tutorial?.destroy();
@@ -372,7 +426,7 @@ export class Game {
     this.world.setVote(0, 0);
 
     this.selected = cfg.me;
-    this.player = this.spawnActor('player', 'Ти', 'red', cfg.me, null);
+    this.player = this.spawnActor('player', 'Ти', opts.team ?? 'red', cfg.me, null);
     cfg.allies.forEach((id, i) => this.spawnActor(`ally${i}`, getChar(id).name, 'red', id, new BotBrain()));
     cfg.enemies.forEach((id, i) => this.spawnActor(`bot${i}`, getChar(id).name, 'blue', id, new BotBrain()));
     this.hud.setupFighters(
@@ -444,8 +498,203 @@ export class Game {
     });
   }
 
+  // ---------- Онлайн ----------
+
+  /** Онлайн: підключитися (створити кімнату або зайти за кодом) → лобі → бій, коли господар натисне «Почати». */
+  private async startOnline(id: CharId, mode: MatchConfig['mode'] | null, code?: string) {
+    this.leaveNet();
+    const link = (c: string) => `${location.origin}${location.pathname}?room=${c}`;
+    const api = {
+      code: code ?? '…',
+      link: '',
+      team: (t: Team) => this.net?.team(t),
+      start: () => this.net?.start(),
+      leave: () => {
+        this.leaveNet();
+        this.menu.show();
+      },
+    };
+    this.menu.showLobby(api);
+    let net: Net;
+    try {
+      net = await Net.connect({ name: getChar(id).name, charId: id, mode: mode ?? undefined }, code);
+    } catch (err) {
+      console.warn('[net]', err);
+      const msg = String((err as Error)?.message ?? err);
+      this.menu.lobbyError(
+        /повна|full/i.test(msg) ? 'Кімната вже повна' : /Бій уже йде|locked/i.test(msg) ? 'У цій кімнаті вже йде бій' : code ? 'Кімнату не знайдено' : 'Сервер гри недоступний',
+      );
+      return;
+    }
+    this.net = net;
+    this.menu.joinCode = null;
+    history.replaceState(null, '', `${location.pathname}?room=${net.code}`);
+    api.code = net.code;
+    api.link = link(net.code);
+    this.menu.showLobby(api);
+    net.onClose = () => {
+      if (this.net !== net) return;
+      this.net = null;
+      if (this.menu.visible) this.menu.lobbyError("Зв'язок із сервером втрачено");
+      else this.showNetChip("Зв'язок із сервером втрачено", true);
+    };
+    net.onLobby = (l) => {
+      this.menu.updateLobby(l, net.id);
+      if (l.phase === 'battle' && !this.onlineBattle) this.beginOnlineBattle(l);
+    };
+    if (net.lobby) net.onLobby(net.lobby);
+  }
+
+  private onlineBattle = false;
+
+  /** Господар натиснув «Почати»: ховаємо лобі, ставимо себе на свою сторону, далі все шле сервер. */
+  private beginOnlineBattle(l: LobbyState) {
+    const net = this.net;
+    const me = l.slots.find((x) => x.id === net?.id);
+    if (!net || !me?.charId) return;
+    this.onlineBattle = true;
+    this.startMatch({ mode: l.mode, me: me.charId, allies: [], enemies: [] }, { keepNet: true, team: me.team });
+    this.player.s.name = me.name;
+    this.refreshNetHud();
+    this.play();
+  }
+
+  private leaveNet() {
+    this.onlineBattle = false;
+    if (this.net) {
+      this.net.leave();
+      this.net = null;
+      if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
+    }
+    this.netChip?.remove();
+    this.netChip = null;
+  }
+
+  /** Плашка з кодом кімнати й кнопкою «Скопіювати посилання». */
+  private showNetChip(text: string, error = false) {
+    if (!this.netChip) {
+      this.netChip = document.createElement('div');
+      this.netChip.className = 'net-chip';
+      this.root.appendChild(this.netChip);
+    }
+    const link = this.net ? `${location.origin}${location.pathname}?room=${this.net.code}` : '';
+    this.netChip.classList.toggle('error', error);
+    this.netChip.innerHTML = `<small>Онлайн</small><b>${text}</b>${link ? '<button class="btn btn-ghost net-copy">Скопіювати посилання</button>' : ''}${error ? '<button class="btn btn-ghost net-back">В меню</button>' : ''}`;
+    this.netChip.querySelector('.net-copy')?.addEventListener('click', (e) => {
+      void navigator.clipboard?.writeText(link);
+      (e.currentTarget as HTMLElement).textContent = 'Скопійовано';
+    });
+    this.netChip.querySelector('.net-back')?.addEventListener('click', () => this.toMenu());
+  }
+
+  private refreshNetHud() {
+    this.hud.setupFighters(
+      this.actors.map((a) => ({
+        key: a.s.id,
+        name: a.s.name,
+        charId: a.s.charId,
+        team: a.s.team,
+        tag: a === this.player ? 'ТИ' : this.net?.lobby?.slots.find((x) => x.id === a.s.id)?.bot ? 'БОТ' : a.s.team === this.player.s.team ? 'СОЮЗНИК' : 'СУПЕРНИК',
+      })),
+    );
+  }
+
+  /** Обробити знімки з сервера: свого бійця вирівняти й перерахувати наперед, інших — у буфер. */
+  private netSync() {
+    const net = this.net;
+    if (!net || !net.inbox.length) return;
+    let changed = false;
+    for (const { at, snap } of net.inbox) {
+      const seen = new Set<string>();
+      for (const f of snap.fighters) {
+        seen.add(f.id);
+        if (f.id === net.id) continue;
+        let a = this.actors.find((o) => o.remote && o.s.id === f.id);
+        if (!a) {
+          a = this.spawnActor(f.id, f.name, f.team, f.charId, null);
+          a.remote = { buf: [] };
+          a.s.pos = { x: f.x, y: f.y, z: f.z };
+          changed = true;
+        }
+        a.remote!.buf.push({ at, f });
+        if (a.remote!.buf.length > 40) a.remote!.buf.shift();
+      }
+      for (let i = this.actors.length - 1; i >= 0; i--) {
+        const a = this.actors[i]!;
+        if (a.remote && !seen.has(a.s.id)) {
+          this.scene.remove(a.view.root, a.blob, a.ring);
+          this.actors.splice(i, 1);
+          changed = true;
+        }
+      }
+    }
+    // Свій боєць: беремо останній знімок як правду і доганяємо ще не підтверджені натискання.
+    const last = net.inbox[net.inbox.length - 1]!.snap.fighters.find((f) => f.id === net.id);
+    net.inbox.length = 0;
+    if (last) {
+      const me = this.player;
+      const s = me.s;
+      if (s.team !== last.team) {
+        s.team = last.team;
+        changed = true;
+      }
+      net.ack(last.ack);
+      const before = { ...s.pos };
+      s.pos = { x: last.x, y: last.y, z: last.z };
+      s.vel = { x: last.vx, y: last.vy, z: last.vz };
+      s.grounded = last.g;
+      s.airTime = last.air;
+      s.jumpQueued = last.jq;
+      s.jumpHeld = last.jh;
+      me.fuel = last.fuel;
+      me.flying = last.fl;
+      for (const i of net.pending) stepFighter(s, me, s.charId, { forward: i.f, right: i.r, jump: i.j, yaw: i.yaw }, TICK_DT, this.boxes, { ceiling: ARENA.flyCeiling });
+      // Дрібну розбіжність не показуємо стрибком: зсуваємо й «попередню» позицію (рендер інтерполює між ними).
+      const err = Math.hypot(s.pos.x - before.x, s.pos.y - before.y, s.pos.z - before.z);
+      if (err < 1.5) {
+        me.prev.x += s.pos.x - before.x;
+        me.prev.y += s.pos.y - before.y;
+        me.prev.z += s.pos.z - before.z;
+      }
+    }
+    if (changed) this.refreshNetHud();
+  }
+
+  /** Інших гравців малюємо на 100 мс у минулому — між двома знімками, тож рух плавний. */
+  private netInterpolate() {
+    if (!this.net) return;
+    const t = performance.now() - NET_DELAY_MS;
+    for (const a of this.actors) {
+      const buf = a.remote?.buf;
+      if (!buf?.length) continue;
+      let i = buf.length - 1;
+      while (i > 0 && buf[i - 1]!.at > t) i--;
+      const b = buf[i]!;
+      const p = i > 0 ? buf[i - 1]! : b;
+      const k = b.at === p.at ? 1 : Math.max(0, Math.min(1, (t - p.at) / (b.at - p.at)));
+      const s = a.s;
+      s.pos.x = p.f.x + (b.f.x - p.f.x) * k;
+      s.pos.y = p.f.y + (b.f.y - p.f.y) * k;
+      s.pos.z = p.f.z + (b.f.z - p.f.z) * k;
+      a.prev.x = s.pos.x;
+      a.prev.y = s.pos.y;
+      a.prev.z = s.pos.z;
+      let dy = b.f.yaw - p.f.yaw;
+      dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      s.yaw = p.f.yaw + dy * k;
+      s.pitch = p.f.pitch + (b.f.pitch - p.f.pitch) * k;
+      s.vel = { x: b.f.vx, y: b.f.vy, z: b.f.vz };
+      s.grounded = b.f.g;
+      s.alive = b.f.alive;
+      s.hp = b.f.hp;
+      a.flying = b.f.fl;
+      a.fuel = b.f.fuel;
+    }
+  }
+
   /** З паузи — у головне меню. */
   private toMenu() {
+    this.leaveNet();
     this.tutorial?.destroy();
     this.tutorial = null;
     if (this.input.locked) document.exitPointerLock();
@@ -547,6 +796,7 @@ export class Game {
       this.player.s.pitch = look.pitch;
     } else this.input.applyLook(0, 0);
 
+    this.netSync();
     this.acc += dt;
     let steps = 0;
     while (this.acc >= TICK_DT && steps < 6) {
@@ -555,6 +805,8 @@ export class Game {
       steps++;
     }
     if (steps === 6) this.acc = 0;
+    this.net?.flush();
+    this.netInterpolate();
     this.render(dt, this.acc / TICK_DT);
 
     this.fpsFrames++;
@@ -574,6 +826,7 @@ export class Game {
       a.prev.y = s.pos.y;
       a.prev.z = s.pos.z;
       a.fireCd -= dt;
+      if (a.remote) continue;
 
       if (!s.alive) {
         movePlayer(s, { forward: 0, right: 0, jump: false, yaw: s.yaw }, dt, this.boxes);
@@ -583,7 +836,6 @@ export class Game {
         continue;
       }
 
-      const speedScale = getChar(s.charId).speed * (a.bot ? BOT.speedFactor : 1);
       let input;
       if (a.dummy) {
         // Манекен: якщо відкинуло — повертається на своє місце, далі стоїть обличчям до гравця.
@@ -623,7 +875,9 @@ export class Game {
       } else {
         const on = this.playing;
         input = { forward: on ? this.input.forward : 0, right: on ? this.input.right : 0, jump: on && this.input.jump, yaw: s.yaw };
-        if (a.view.kickWindup && a.view.holdKick) this.chargeInput(a, on, dt);
+        // Онлайн: натискання йдуть на сервер, а в себе рахуємо те саме наперед (передбачення).
+        if (this.net) this.net.push({ f: input.forward, r: input.right, j: input.jump, yaw: s.yaw, pitch: s.pitch });
+        else if (a.view.kickWindup && a.view.holdKick) this.chargeInput(a, on, dt);
         else if (on && this.input.fireHeld && a.fireCd <= 0) this.fire(a, null);
       }
 
@@ -634,18 +888,7 @@ export class Game {
         a.flyBurst -= dt;
         if (a.flyBurst > 0) input = { ...input, jump: true };
       }
-      a.flying = canFly && input.jump && !s.grounded && a.fuel > 0;
-      if (a.flying) {
-        s.vel.y = Math.min(s.vel.y + FLY.thrust * dt, FLY.maxClimb);
-        a.fuel = Math.max(0, a.fuel - dt);
-      } else if (canFly) a.fuel = Math.min(FLY.fuel, a.fuel + (s.grounded ? FLY.regenGround : FLY.regenAir) * dt);
-
-      const ev = movePlayer(s, input, dt, this.boxes, speedScale, canFly && !s.grounded ? FLY.airAccel : PLAYER.airAccel);
-      const ceiling = ARENA.flyCeiling ?? FLY.ceiling;
-      if (canFly && s.pos.y > ceiling) {
-        s.pos.y = ceiling;
-        if (s.vel.y > 0) s.vel.y = 0;
-      }
+      const ev = stepFighter(s, a, s.charId, input, dt, this.boxes, { speedFactor: a.bot ? BOT.speedFactor : 1, ceiling: ARENA.flyCeiling });
       if (a === this.player && this.tutorial && this.playing) {
         const t = this.tutorial.stats;
         t.move += Math.hypot(s.pos.x - a.prev.x, s.pos.z - a.prev.z);
@@ -678,9 +921,22 @@ export class Game {
     for (const o of this.actors) {
       if (o === owner || !o.s.alive || o.s.team === owner.s.team) continue;
       list.push(o);
-      boxes.push(playerAABB(o.s.pos));
+      boxes.push(this.hitBox(o));
     }
     return { list, boxes };
+  }
+
+  /** Тіло для влучань: за реальною висотою моделі, а не стандартні 1.8 м. */
+  private hitBox(o: Actor): AABB {
+    const b = playerAABB(o.s.pos);
+    const h = o.view.hitHeight ?? PLAYER.height;
+    const r = o.view.hitRadius ?? PLAYER.radius;
+    b.max.y = o.s.pos.y + h;
+    b.min.x = o.s.pos.x - r;
+    b.max.x = o.s.pos.x + r;
+    b.min.z = o.s.pos.z - r;
+    b.max.z = o.s.pos.z + r;
+    return b;
   }
 
   /** Точка, куди дивиться приціл гравця (промінь із центру екрана). */
@@ -1060,7 +1316,31 @@ export class Game {
     this.projectiles.push({ p, owner, mesh, prev: { ...p.pos }, lamp: mesh.getObjectByName('lamp') ?? null, egg, chick, hatched: false });
   }
 
+  /** На змаху вниз — з кінчиків крил легкі хмаринки повітря, що йдуть униз і назад. */
+  private flamingoAir(lp: LiveProjectile) {
+    const inner = lp.mesh.children[0];
+    if (!inner) return;
+    const back = this.tmpD.set(lp.p.vel.x, lp.p.vel.y, lp.p.vel.z).normalize().multiplyScalar(-1);
+    // Кінчик крила з урахуванням поточного змаху.
+    const a = this.flapU.value;
+    const d = FLAP_TIP - FLAP_SHOULDER;
+    const down = this.flapU.value < this.flapPrev;
+    const puff = down && this.flapU.value <= 0.1 && this.flapPrev > 0.1; // раз за змах — крило проходить середину
+    for (const sx of [-1, 1]) {
+      const tip = inner.localToWorld(new THREE.Vector3(sx * (FLAP_SHOULDER + d * Math.cos(a)), FLAP_PIVOT_Y + d * Math.sin(a), 0));
+      // Тонкий слід повітря з кінчика (як у літака).
+      this.effects.burst(tip, back, 1, [0xffffff, 0xe6f0ff], { speed: 0.4, spread: 0.2, size: 0.035, life: 0.3, gravity: 0 });
+      // На змаху вниз — клубок повітря, що збивається вниз і назад.
+      if (puff) this.effects.smoke(tip, new THREE.Vector3(back.x * 1.2, -2.2, back.z * 1.2), 0.22, 0.42, 0xeaf2ff);
+    }
+  }
+
   private tickProjectiles(dt: number) {
+    // Змах: швидко вниз, трохи повільніше вгору; ~4.5 змахи на секунду.
+    this.flapPrev = this.flapU.value;
+    this.flapT += dt * FLAP_HZ * Math.PI * 2;
+    const ph = Math.sin(this.flapT);
+    this.flapU.value = 0.15 + ph * 0.75;
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const lp = this.projectiles[i]!;
       lp.prev = { ...lp.p.pos };
@@ -1445,6 +1725,7 @@ export class Game {
           const k = Math.min(1, (p.age - (lp.p as { hatchAge?: number }).hatchAge!) / 0.15);
           lp.chick.scale.setScalar(0.4 + 0.6 * k + Math.sin(p.age * 38) * 0.05);
         } else if (p.kind === 'shovel' || p.kind === 'egg') lp.mesh.rotateX(p.spin);
+        if (p.kind === 'flamingo') this.flamingoAir(lp);
         if (p.kind === 'flamingo' && Math.random() < 0.7) {
           this.effects.burst(lp.mesh.position, v.normalize().negate(), 1, [0xffd27a, 0xff9a2e, 0xffffff], { speed: 1.5, spread: 0.4, size: 0.07, life: 0.35, gravity: -1 });
         }

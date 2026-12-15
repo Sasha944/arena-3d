@@ -8,3 +8,6 @@ export * from './maps';
 export * from './characters';
 export * from './projectile';
 export * from './damage';
+export * from './fighter';
+export * from './net';
+export * from './bot';

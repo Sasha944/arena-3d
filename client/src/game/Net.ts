@@ -1,0 +1,93 @@
+import { Client, type Room } from '@colyseus/sdk';
+import { MSG_INPUT, MSG_LOBBY, MSG_SNAP, MSG_START, MSG_TEAM, NET_PORT, ROOM_NAME, type JoinOptions, type LobbyState, type NetInput, type NetSnapshot, type Team } from '@arena/shared';
+
+/** Адреса сервера гри: зі змінної середовища (прод), інакше той самий хост, порт 2567 (розробка). */
+export function serverUrl() {
+  const env = import.meta.env.VITE_GAME_SERVER as string | undefined;
+  if (env) return env;
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${proto}://${location.hostname}:${NET_PORT}`;
+}
+
+/**
+ * З'єднання з кімнатою бою. Чесна схема: ми шлемо лише натискання (пачками раз на кадр),
+ * сервер рахує все й присилає знімки стану.
+ */
+export class Net {
+  readonly room: Room;
+  /** Знімки, що прийшли, але ще не оброблені грою. */
+  readonly inbox: { at: number; snap: NetSnapshot }[] = [];
+  /** Ще не підтверджені сервером вводи — для передбачення й перерахунку. */
+  readonly pending: NetInput[] = [];
+  private outbox: NetInput[] = [];
+  private seq = 0;
+  onClose: (() => void) | null = null;
+  /** Склад кімнати й стадія (лобі / бій). */
+  lobby: LobbyState | null = null;
+  onLobby: ((l: LobbyState) => void) | null = null;
+
+  private constructor(room: Room) {
+    this.room = room;
+    room.onMessage(MSG_SNAP, (snap: NetSnapshot) => this.inbox.push({ at: performance.now(), snap }));
+    room.onMessage(MSG_LOBBY, (l: LobbyState) => {
+      this.lobby = l;
+      this.onLobby?.(l);
+    });
+    room.onLeave(() => this.onClose?.());
+  }
+
+  /** Створити нову кімнату або зайти в існуючу за кодом. */
+  static async connect(opts: JoinOptions, code?: string): Promise<Net> {
+    const client = new Client(serverUrl());
+    const room = code ? await client.joinById(code, opts) : await client.create(ROOM_NAME, opts);
+    return new Net(room);
+  }
+
+  get id() {
+    return this.room.sessionId;
+  }
+  get code() {
+    return this.room.roomId;
+  }
+
+  /** Ввід за один такт: запам'ятовуємо для перерахунку й кладемо у відправку. */
+  push(i: Omit<NetInput, 'seq'>): NetInput {
+    const inp: NetInput = { ...i, seq: ++this.seq };
+    this.pending.push(inp);
+    this.outbox.push(inp);
+    return inp;
+  }
+
+  /** Раз на кадр: відправити накопичені вводи однією пачкою. */
+  flush() {
+    if (!this.outbox.length) return;
+    this.room.send(MSG_INPUT, this.outbox);
+    this.outbox = [];
+  }
+
+  /** Сервер врахував вводи до ack включно — їх більше не перераховуємо. */
+  ack(seq: number) {
+    let n = 0;
+    while (n < this.pending.length && this.pending[n]!.seq <= seq) n++;
+    if (n) this.pending.splice(0, n);
+  }
+
+  /** Лобі: перейти в команду (разом з господарем — червоні, проти — сині). */
+  team(t: Team) {
+    this.room.send(MSG_TEAM, t);
+  }
+
+  /** Лобі: господар починає бій. */
+  start() {
+    this.room.send(MSG_START);
+  }
+
+  get isHost() {
+    return this.lobby?.host === this.id;
+  }
+
+  leave() {
+    this.onClose = null;
+    void this.room.leave(true);
+  }
+}
