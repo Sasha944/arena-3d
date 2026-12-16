@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CHARACTERS, WEAPONS, getChar, type CharId, type LobbyState, type Team } from '@arena/shared';
+import { CHARACTERS, DEFAULT_GOAL, GOAL_OPTIONS, WEAPONS, cleanGoal, getChar, matchKind, type CharId, type LobbyState, type MatchKind, type Team } from '@arena/shared';
 import type { AnimInput, CharacterView } from '../characters/CharacterView';
 
 export type MatchMode = '1v1' | '2v2';
@@ -10,6 +10,30 @@ export interface MatchConfig {
   me: CharId;
   allies: CharId[];
   enemies: CharId[];
+  /** До скількох вбивств (1×1) / раундів (2×2); нема — без ліміту (навчання). */
+  goal?: number;
+}
+
+/** Підпис вибору: 1×1 — вбивства, 2×2 — раунди. */
+function goalLabel(kind: MatchKind) {
+  return kind === 'rounds' ? 'Раундів до перемоги' : 'Вбивств до перемоги';
+}
+
+/** Кнопки 3 / 5 / 7 / 9 (або просто текст, якщо обирати не тобі). */
+function goalPicker(kind: MatchKind, goal: number, canPick: boolean) {
+  return `<div class="goal-pick"><span>${goalLabel(kind)}</span>${
+    canPick
+      ? GOAL_OPTIONS.map((n) => `<button class="${n === goal ? 'on' : ''}" data-goal="${n}">${n}</button>`).join('')
+      : `<b>${goal}</b>`
+  }</div>`;
+}
+
+/** Останній вибір запам'ятовуємо окремо для вбивств і раундів. */
+export function savedGoal(kind: MatchKind) {
+  return cleanGoal(Number(localStorage.getItem(`arena.goal.${kind}`)) || DEFAULT_GOAL[kind], kind);
+}
+function saveGoal(kind: MatchKind, n: number) {
+  localStorage.setItem(`arena.goal.${kind}`, String(n));
 }
 
 interface Slot {
@@ -25,12 +49,13 @@ export interface LobbyApi {
   code: string;
   link: string;
   team: (t: Team) => void;
+  goal: (n: number) => void;
   start: () => void;
   leave: () => void;
 }
 
 /** Герої, яких уже можна обрати (решта — «Скоро», поки немає нормальних 3D-моделей). */
-const PLAYABLE: CharId[] = ['sanych', 'lysyi'];
+const PLAYABLE: CharId[] = ['sanych', 'lysyi', 'dykyi'];
 
 const IDLE: AnimInput = { speed: 0, localForward: 0, localRight: 0, grounded: true, vy: 0, alive: true, pitch: 0, ready: 1 };
 
@@ -261,7 +286,9 @@ export class Menu {
       const label = other === host.team ? `Грати разом з ${host.name}` : `Грати проти ${host.name}`;
       side = `<button class="btn btn-ghost" data-l="side" data-team="${other}"${freeIn(other) ? '' : ' disabled'}>${label}</button>`;
     }
+    const kind = matchKind(l.mode);
     actions.innerHTML = `
+      ${goalPicker(kind, l.goal, isHost)}
       <button class="btn btn-ghost" data-l="copyid">Скопіювати ID</button>
       <button class="btn btn-ghost" data-l="copy">Скопіювати посилання</button>
       ${side}
@@ -282,6 +309,12 @@ export class Menu {
     });
     actions.querySelector('[data-l="side"]')?.addEventListener('click', (e) => api.team((e.currentTarget as HTMLElement).dataset.team as Team));
     actions.querySelector('[data-l="start"]')?.addEventListener('click', () => api.start());
+    for (const b of actions.querySelectorAll<HTMLElement>('[data-goal]'))
+      b.addEventListener('click', () => {
+        const n = Number(b.dataset.goal);
+        saveGoal(kind, n);
+        api.goal(n);
+      });
   }
 
   /** Не вдалося підключитися — показуємо причину й кнопку «Назад». */
@@ -371,6 +404,11 @@ export class Menu {
     this.el.querySelector('.sel-actions')!.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest('button');
       if (!b) return;
+      if (b.dataset.goal) {
+        saveGoal(matchKind(this.mode), Number(b.dataset.goal));
+        for (const x of b.parentElement!.querySelectorAll('button')) x.classList.toggle('on', x === b);
+        return;
+      }
       if (b.dataset.act === 'ok') {
         this.confirmed[this.active] = true;
         this.active = this.nextFree();
@@ -391,6 +429,7 @@ export class Menu {
           me: this.slots[0]!.id,
           allies: this.slots.filter((s, i) => i > 0 && s.team === 'red').map((s) => s.id),
           enemies: this.slots.filter((s) => s.team === 'blue').map((s) => s.id),
+          goal: savedGoal(matchKind(this.mode)),
         });
         return;
       }
@@ -448,7 +487,8 @@ export class Menu {
         : this.learn
           ? 'Покрокові підказки: рух, стрільба, фішки героя'
           : '';
-      actions.innerHTML = `<button class="btn btn-primary" data-act="go">${this.online ? (this.joinCode ? 'Зайти в кімнату' : 'Створити кімнату') : this.learn ? 'Почати навчання' : 'В бій'} <i>→</i></button>`;
+      const kind = matchKind(this.mode);
+      actions.innerHTML = `${this.online || this.learn ? '' : goalPicker(kind, savedGoal(kind), true)}<button class="btn btn-primary" data-act="go">${this.online ? (this.joinCode ? 'Зайти в кімнату' : 'Створити кімнату') : this.learn ? 'Почати навчання' : 'В бій'} <i>→</i></button>`;
     }
     // Під кожним бійцем — своя кнопка «Поміняти» (лише коли всі обрані).
     const swaps = this.el.querySelector('.sel-swaps')!;
@@ -535,6 +575,8 @@ class MenuStage {
       }
       if (!v && s.show) {
         const view = this.makeView(s.id, s.team);
+        // На подіумі Пінгвінатор пончик лише тримає (їсть — у грі).
+        view.idleEating = false;
         const p = this.place(i, slots);
         view.root.position.set(p.x, 0, p.z);
         // Боком один до одного (трохи розвернуті до камери).
@@ -573,7 +615,9 @@ class MenuStage {
       v.t += dt;
       const pop = Math.min(1, v.t / 0.35);
       const e = 1 - (1 - pop) ** 3;
-      v.view.root.scale.setScalar(0.85 + 0.15 * e);
+      // Велетень (Пінгвінатор) на подіумі — у зріст решти, щоб влазив у кадр.
+      const fit = Math.min(1, 2.6 / (v.view.visualHeight ?? 1.8));
+      v.view.root.scale.setScalar((0.85 + 0.15 * e) * fit);
       v.view.root.position.y = (1 - e) * -0.25;
       v.view.root.rotation.y = v.view.root.userData.baseYaw + Math.sin(v.t * 0.8 + v.slot) * 0.06;
       const ring = v.view.root.getObjectByName('podium') as THREE.Mesh | undefined;

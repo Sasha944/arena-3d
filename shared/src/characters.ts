@@ -47,6 +47,8 @@ export interface CharDef {
   color: string;
   /** Вміє літати (Space у повітрі — тяга, витрачає паливо). */
   canFly?: boolean;
+  /** Суперсила «дзиґа» (подвійне натискання напрямку). */
+  spin?: boolean;
   /** Фрази над головою після вбивства. */
   taunts: string[];
   /** Озвучені фрази після вбивства (файли в client/public). Якщо є — замість табличок-фраз. Відсутні файли пропускаються. */
@@ -66,9 +68,10 @@ export const WEAPONS: Record<WeaponKind, WeaponDef> = {
     kind: 'shovel', name: 'Підкидна лопата', speed: 15, gravity: 6.5, count: 1, spread: 0, cooldown: 0.7,
     damage: DAMAGE.shovel.hit, blast: 0.9, blastDamage: DAMAGE.shovel.blast, knock: 11, bounce: false, fuse: 0, radius: 0.2, spin: 14,
   },
+  // Великий пінгвін летить так швидко, що аж горить; вибухає при першому ж зіткненні.
   penguin: {
-    kind: 'penguin', name: 'Пінгвін-граната', speed: 12, gravity: 10, count: 1, spread: 0, cooldown: 1.15,
-    damage: DAMAGE.penguin.hit, blast: 3.4, blastDamage: DAMAGE.penguin.blast, knock: 7, bounce: true, fuse: 2.2, radius: 0.22, spin: 4,
+    kind: 'penguin', name: 'Палаючий пінгвін', speed: 34, gravity: 4, count: 1, spread: 0, cooldown: 1.2,
+    damage: DAMAGE.penguin.hit, blast: 3.2, blastDamage: DAMAGE.penguin.blast, knock: 9, bounce: false, fuse: 0, radius: 0.5, spin: 11,
   },
 };
 
@@ -78,7 +81,7 @@ export const CHARACTERS: CharDef[] = [
     voiceKill: ['voice/sanych-kill-1.m4a', 'voice/sanych-kill-2.m4a'] },
   { id: 'lysyi', name: 'Чорний маг', subtitle: 'Той шо яйця краде', tagline: 'Яйця по 17 ₴. Затисни мишку — удар з ноги з вихором.', weapon: 'egg', speed: 2, color: '#ffd54a', taunts: ['По 17 гривень!', 'Свіженькі!', 'Ще є два!'] },
   { id: 'kopach', name: 'Копач', tagline: 'Каска, окуляри, лопата. Дипломатія скінчилась.', weapon: 'shovel', speed: 1.02, color: '#9bd35a', taunts: ['Закопав!', 'Копаємо далі!', 'Дипломатія!'] },
-  { id: 'dykyi', name: 'Пінгвінатор', tagline: 'Усміхається. Кидає пінгвінів. Не обіймає.', weapon: 'penguin', speed: 0.88, color: '#5b8cff', taunts: ['Ха-ха-ха!', 'Пінгвін прилетів!', 'Обійми пінгвіна!'] },
+  { id: 'dykyi', name: 'Пінгвінатор', subtitle: 'Палаючий пінгвін · кувирок', tagline: 'Швидкий товстун. Їсть пончик, кидає пінгвінів. Двічі натисни напрям — кувирок повітряною кулею.', weapon: 'penguin', speed: 1.6, color: '#5b8cff', spin: true, taunts: ['Ха-ха-ха!', 'Пінгвін прилетів!', 'Смачного!', 'Ще пончик!'] },
 ];
 
 export const getChar = (id: CharId) => CHARACTERS.find((c) => c.id === id)!;

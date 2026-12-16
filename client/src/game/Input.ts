@@ -1,8 +1,20 @@
-import { CAMERA, clamp } from '@arena/shared';
+import { CAMERA, SPIN, clamp } from '@arena/shared';
 
 /** Клавіатура + миша з Pointer Lock. Поворот миші накопичується одразу (без затримки тику). */
+const DIR_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+const TAP_DIR: Record<string, number> = { KeyW: 1, ArrowUp: 1, KeyS: 2, ArrowDown: 2, KeyA: 3, ArrowLeft: 3, KeyD: 4, ArrowRight: 4 };
+
 export class Input {
   private keys = new Set<string>();
+  private lastTap = new Map<string, number>();
+  private doubleTap = 0;
+
+  /** Напрям подвійного натискання з минулого разу (0 — не було; 1 вперед, 2 назад, 3 ліво, 4 право) і скинути. */
+  consumeDoubleTap() {
+    const d = this.doubleTap;
+    this.doubleTap = 0;
+    return d;
+  }
   fireHeld = false;
   locked = false;
   /** Накопичений поворот від миші з моменту останнього consumeLook(). */
@@ -16,6 +28,15 @@ export class Input {
   constructor(private canvas: HTMLCanvasElement) {
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+      // Подвійне натискання напрямку (не автоповтор утримуваної клавіші).
+      if (!e.repeat && DIR_KEYS.includes(e.code)) {
+        const now = performance.now();
+        const prev = this.lastTap.get(e.code);
+        if (prev !== undefined && now - prev < SPIN.doubleTap * 1000) {
+          this.doubleTap = TAP_DIR[e.code] ?? 0;
+          this.lastTap.delete(e.code);
+        } else this.lastTap.set(e.code, now);
+      }
       this.keys.add(e.code);
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));

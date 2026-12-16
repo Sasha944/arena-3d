@@ -1,5 +1,5 @@
 import { Client, type Room } from '@colyseus/sdk';
-import { MSG_FIRE, MSG_HIT, MSG_IMPACT, MSG_INPUT, MSG_LOBBY, MSG_SHOT, MSG_SNAP, MSG_START, MSG_TEAM, NET_PORT, ROOM_NAME, type JoinOptions, type LobbyState, type NetFire, type NetHit, type NetImpact, type NetInput, type NetShot, type NetSnapshot, type Team } from '@arena/shared';
+import { MSG_FIRE, MSG_GOAL, MSG_HIT, MSG_IMPACT, MSG_INPUT, MSG_LOBBY, MSG_SHOT, MSG_SNAP, MSG_START, MSG_TEAM, NET_PORT, ROOM_NAME, type JoinOptions, type LobbyState, type NetFire, type NetHit, type NetImpact, type NetInput, type NetShot, type NetSnapshot, type Team } from '@arena/shared';
 
 /** Адреса сервера гри: зі змінної середовища (прод), інакше той самий хост, порт 2567 (розробка). */
 /** Сервер гри в інтернеті (Railway). */
@@ -93,6 +93,11 @@ export class Net {
   /** Лобі: перейти в команду (разом з господарем — червоні, проти — сині). */
   team(t: Team) {
     this.room.send(MSG_TEAM, t);
+  }
+
+  /** Лобі: господар обирає, до скількох грати. */
+  goal(n: number) {
+    this.room.send(MSG_GOAL, n);
   }
 
   /** Лобі: господар починає бій. */

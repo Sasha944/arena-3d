@@ -14,10 +14,14 @@ export interface AnimInput {
   ready: number;
   /** Зараз працює тяга польоту. */
   flying?: boolean;
+  /** Кувирок: k — 0…1 від початку до кінця, f/r — напрям (вперед/вправо). */
+  roll?: { k: number; f: number; r: number };
 }
 
 /** Спільний інтерфейс для блокової та .glb-моделі. */
 export interface CharacterView {
+  /** Чи може герой сам щось робити «між справами» (Пінгвінатор їсть пончик). На подіумі меню — ні. */
+  idleEating?: boolean;
   /** Видимий зріст моделі, м (якщо відрізняється від стандартних 1.8). Камера відсувається пропорційно. */
   readonly visualHeight?: number;
   /** Висота й ширина «тіла» для влучань (модель вища за стандартні 1.8 м). */
@@ -50,6 +54,8 @@ export interface CharacterView {
   land(strength: number): void;
   /** Світова позиція дула зброї. */
   getMuzzle(out: THREE.Vector3): THREE.Vector3;
+  /** Відкусив пончик цього кадру: true і точка рота (для крихт). */
+  popBite?(out: THREE.Vector3): boolean;
   /** Радість після вбивства. */
   celebrate?(): void;
   /** Світова точка вихлопу (сопло бочки) — звідти йде дим. null — диму немає. */

@@ -23,6 +23,10 @@ export class Hud {
   private dead: HTMLElement;
   private deadTimer: HTMLElement;
   private overlay: HTMLElement;
+  private banner: HTMLElement;
+  private bannerT = 0;
+  private result: HTMLElement;
+  private matchNote: HTMLElement;
   private hitTimer = 0;
   private lastHp = -1;
   private spread = 0;
@@ -56,8 +60,21 @@ export class Hud {
       <div class="stats shadow"></div>
       <div class="killfeed"></div>
       <div class="hp shadow"><div class="num">100</div><div class="bar"><div class="fill"></div><div class="ghost"></div></div></div>
-      <div class="weapon shadow"><div class="fuel"><span>ПОЛІТ · тримай Space</span><div class="wbar"><div class="ffill"></div></div></div><div class="wname"></div><div class="wbar"><div class="wfill"></div></div></div>
+      <div class="weapon shadow"><div class="super"><span>ДЗИҐА</span><div class="wbar"><div class="sfill"></div></div></div><div class="fuel"><span>ПОЛІТ · тримай Space</span><div class="wbar"><div class="ffill"></div></div></div><div class="wname"></div><div class="wbar"><div class="wfill"></div></div></div>
       <div class="dead shadow">ВИБУТО<small></small></div>
+      <div class="round-banner"><small></small><b></b></div>
+      <div class="overlay result" style="display:none"><div class="card">
+        <div class="pause-left">
+          <small class="pause-kicker">Матч завершено</small>
+          <h1></h1>
+          <div class="result-score"></div>
+          <div class="pause-btns">
+            <button class="btn btn-primary again">Ще раз <i>→</i></button>
+            <button class="btn btn-ghost res-menu">Вийти в меню</button>
+          </div>
+        </div>
+        <div class="result-table"></div>
+      </div></div>
       <div class="overlay"><div class="card">
         <div class="pause-left">
           <small class="pause-kicker">Гру зупинено</small>
@@ -89,7 +106,10 @@ export class Hud {
     this.vignette = this.q('.vignette');
     this.dead = this.q('.dead');
     this.deadTimer = this.q('.dead small');
-    this.overlay = this.q('.overlay');
+    this.overlay = this.q('.overlay:not(.result)');
+    this.banner = this.q('.round-banner');
+    this.result = this.q('.overlay.result');
+    this.matchNote = this.q('.fcenter small');
     this.wName = this.q('.weapon .wname');
     this.wFill = this.q('.weapon .wfill');
     this.fuelBox = this.q('.weapon .fuel');
@@ -98,6 +118,28 @@ export class Hud {
 
   onPlayClick(cb: () => void) {
     this.q('.overlay .play').addEventListener('click', cb);
+  }
+
+  private superBox: HTMLElement | null = null;
+  private sFill: HTMLElement | null = null;
+  private lastSuper = '';
+  /**
+   * Шкала дзиґи: 0…1 — заряд (1 — готова), від’ємне — крутиться (−1…0, скільки лишилось); null — немає суперсили.
+   */
+  setSuper(v: number | null) {
+    this.superBox ??= this.q('.weapon .super');
+    this.sFill ??= this.q('.weapon .sfill');
+    const key = v === null ? 'n' : v.toFixed(2);
+    if (key === this.lastSuper) return;
+    this.lastSuper = key;
+    this.superBox.style.display = v === null ? 'none' : 'block';
+    if (v === null) return;
+    const ready = v >= 1;
+    const spinning = v < 0;
+    this.superBox.classList.toggle('ready', ready);
+    this.sFill.style.width = `${Math.round((spinning ? -v : v) * 100)}%`;
+    this.sFill.style.background = spinning ? '#ff9a2e' : ready ? '#ffd54a' : '#8a8f99';
+    (this.superBox.firstElementChild as HTMLElement).textContent = spinning ? 'КУВИРОК!' : ready ? 'КУВИРОК ГОТОВИЙ · двічі натисни напрям' : 'КУВИРОК · заряджається';
   }
 
   /** Шкала палива польоту; null — у персонажа немає польоту. */
@@ -149,6 +191,45 @@ export class Hud {
 
   onMenuClick(cb: () => void) {
     this.q('.overlay .to-menu').addEventListener('click', cb);
+    this.q('.overlay .res-menu').addEventListener('click', cb);
+  }
+  onAgainClick(cb: () => void) {
+    this.q('.overlay .again').addEventListener('click', cb);
+  }
+
+  /** Підпис під рахунком: «До 5 вбивств» / «Раунд 2 · до 3». null — стандартний. */
+  setMatchNote(text: string | null) {
+    this.matchNote.textContent = text ?? 'ПОТУЖНА РАДА';
+  }
+
+  /** Великий напис посеред екрана на кілька секунд (раунд, хто взяв раунд). */
+  showBanner(kicker: string, title: string, team: Team | null = null, seconds = 2.5) {
+    this.q('.round-banner small').textContent = kicker;
+    const b = this.q('.round-banner b');
+    b.textContent = title;
+    b.className = team ?? '';
+    this.banner.classList.add('on');
+    this.bannerT = seconds;
+  }
+
+  /** Підсумок матчу. again=false — без кнопки «Ще раз» (онлайн). */
+  showResult(
+    r: { title: string; win: boolean; red: number; blue: number; rows: { name: string; team: Team; k: number; d: number }[]; again: boolean } | null,
+  ) {
+    if (!r) {
+      this.result.style.display = 'none';
+      return;
+    }
+    this.banner.classList.remove('on');
+    const h = this.q('.result h1');
+    h.textContent = r.title;
+    h.classList.toggle('win', r.win);
+    this.q('.result-score').innerHTML = `<span class="red">${r.red}</span><i>:</i><span class="blue">${r.blue}</span>`;
+    this.q('.result-table').innerHTML =
+      '<div class="h">Боєць</div><div class="h n">Вбив</div><div class="h n">Загинув</div>' +
+      r.rows.map((x) => `<div class="${x.team}">${x.name}</div><div class="n">${x.k}</div><div class="n">${x.d}</div>`).join('');
+    (this.q('.result .again') as HTMLElement).style.display = r.again ? '' : 'none';
+    this.result.style.display = 'flex';
   }
 
   /** Шкали життя бійців угорі (як у файтингах): твоя команда зліва, суперники справа. */
@@ -191,7 +272,7 @@ export class Hud {
       r.alive = alive;
       r.el.classList.toggle('dead', !alive);
     }
-    const note = alive ? '' : `${Math.ceil(Math.max(0, respawnIn))}`;
+    const note = alive || !Number.isFinite(respawnIn) ? '' : `${Math.ceil(Math.max(0, respawnIn))}`;
     if (note !== r.note$) {
       r.note$ = note;
       r.note.textContent = note ? `↻ ${note}` : '';
@@ -229,10 +310,14 @@ export class Hud {
       return;
     }
     this.dead.style.display = 'flex';
-    this.deadTimer.textContent = `Респавн через ${Math.ceil(Math.min(respawnIn, RESPAWN_DELAY))}…`;
+    this.deadTimer.textContent = Number.isFinite(respawnIn) ? `Респавн через ${Math.ceil(Math.min(respawnIn, RESPAWN_DELAY))}…` : 'Чекай наступного раунду';
   }
 
   update(dt: number, moveSpeed: number) {
+    if (this.bannerT > 0) {
+      this.bannerT -= dt;
+      if (this.bannerT <= 0) this.banner.classList.remove('on');
+    }
     if (this.hitTimer > 0) {
       this.hitTimer -= dt;
       if (this.hitTimer <= 0) {

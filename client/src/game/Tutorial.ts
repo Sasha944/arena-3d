@@ -15,6 +15,10 @@ export interface TutorialStats {
   kicks: number;
   /** Влучань ударом ногою з повною силою. */
   fullKickHits: number;
+  /** Кувирків (Пінгвінатор). */
+  rolls: number;
+  /** Влучань кувирком у манекен. */
+  rollHits: number;
 }
 
 interface Step {
@@ -108,6 +112,35 @@ const STEPS: Partial<Record<CharId, Step[]>> = {
       need: 1,
     },
   ],
+  dykyi: [
+    MOVE,
+    LOOK,
+    JUMP,
+    {
+      title: 'Кидок пінгвіна',
+      text: 'ЛКМ — Пінгвінатор замахується й жбурляє пінгвіна. Той летить так швидко, що загоряється, а там, де впаде, — вибух і пір’я. Влуч у манекен.',
+      keys: [['ЛКМ', 'Кинути пінгвіна']],
+      goal: 'Влуч пінгвіном у манекен',
+      metric: 'hits',
+      need: 3,
+    },
+    {
+      title: 'Кувирок',
+      text: 'Двічі швидко натисни напрям — W W уперед, S S назад, A A чи D D убік — і він згорнеться в повітряну кулю й покотиться туди. Шкала «Кувирок» справа внизу — коли повна, можна.',
+      keys: [['W W · S S · A A · D D', 'Кувирок у той бік']],
+      goal: 'Зроби кувирок',
+      metric: 'rolls',
+      need: 2,
+    },
+    {
+      title: 'Збий кувирком',
+      text: 'Кувирок збиває з ніг і ранить того, у кого влетиш. Розженись кувирком прямо в манекен.',
+      keys: [['W W', 'Кувирок уперед']],
+      goal: 'Влети кувирком у манекен',
+      metric: 'rollHits',
+      need: 1,
+    },
+  ],
 };
 
 /**
@@ -115,7 +148,7 @@ const STEPS: Partial<Record<CharId, Step[]>> = {
  * Вигляд — як у паузи.
  */
 export class Tutorial {
-  readonly stats: TutorialStats = { move: 0, look: 0, jump: 0, fly: 0, hits: 0, kicks: 0, fullKickHits: 0 };
+  readonly stats: TutorialStats = { move: 0, look: 0, jump: 0, fly: 0, hits: 0, kicks: 0, fullKickHits: 0, rolls: 0, rollHits: 0 };
   private steps: Step[];
   private idx = -1;
   private base = 0;

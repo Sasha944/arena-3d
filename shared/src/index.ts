@@ -11,3 +11,5 @@ export * from './damage';
 export * from './fighter';
 export * from './net';
 export * from './bot';
+export * from './match';
+export * from './spin';

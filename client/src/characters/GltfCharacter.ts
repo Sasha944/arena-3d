@@ -4,6 +4,7 @@ import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { PLAYER, type CharId } from '@arena/shared';
 import { damp, type AnimInput, type CharacterView } from './CharacterView';
 import { findClips, type ClipName } from './loadModel';
+import { Donut } from './Donut';
 
 const FADE = 0.2;
 
@@ -41,8 +42,12 @@ interface ModelCfg {
   kickDur?: number;
   /** Розтягнути модель ушир (1 — як є). */
   width?: number;
+  /** Радіус тіла для влучань, м (якщо модель товща за стандарт). */
+  hitR?: number;
+  /** Товстун на ногах (Пінгвінатор): хода перевальцем, пінгвін у правій, пончик у лівій, дзиґа. */
+  fat?: { penguinSize: number };
   /** Процедурна анімація кістками (коли в моделі немає кліпів). */
-  bones?: { head: string; chest: string; spine: string; armR: string; foreR: string; armL: string; hand: string; foreL?: string; neck?: string; handL?: string; thighR?: string; shinR?: string; footR?: string };
+  bones?: { head: string; chest: string; spine: string; armR: string; foreR: string; armL: string; hand: string; foreL?: string; neck?: string; handL?: string; thighR?: string; shinR?: string; footR?: string; thighL?: string; shinL?: string };
 }
 
 const MODEL_CFG: Partial<Record<CharId, ModelCfg>> = {
@@ -56,6 +61,30 @@ const MODEL_CFG: Partial<Record<CharId, ModelCfg>> = {
       isVehicle: (p) => p.y < 0.3 || Math.abs(p.z) > 0.24 || p.x < -0.17,
     },
     bones: { head: 'Head', chest: 'Spine02', spine: 'Spine01', armR: 'R_Upperarm', foreR: 'R_Forearm', armL: 'L_Upperarm', hand: 'R_Hand' },
+  },
+  dykyi: {
+    facing: Math.PI / 2, // модель Tripo дивиться в +X
+    height: 2.85, // як Чорний маг разом із левітацією
+    hitR: 0.65,
+    glow: 0.3,
+    throwDur: 0.62,
+    fat: { penguinSize: 1.25 },
+    bones: {
+      head: 'Head',
+      neck: 'NeckTwist01',
+      chest: 'Spine02',
+      spine: 'Spine01',
+      armR: 'R_Upperarm',
+      foreR: 'R_Forearm',
+      hand: 'R_Hand',
+      armL: 'L_Upperarm',
+      foreL: 'L_Forearm',
+      handL: 'L_Hand',
+      thighR: 'R_Thigh',
+      shinR: 'R_Calf',
+      thighL: 'L_Thigh',
+      shinL: 'L_Calf',
+    },
   },
   lysyi: {
     facing: Math.PI / 2, // модель Tripo дивиться в +X
@@ -101,9 +130,18 @@ const qb = new THREE.Quaternion();
 const va = new THREE.Vector3();
 const vb = new THREE.Vector3();
 const vc = new THREE.Vector3();
+const vd = new THREE.Vector3();
 const qr = new THREE.Quaternion();
 const qp = new THREE.Quaternion();
 const qw = new THREE.Quaternion();
+/** Вісь згину пальців у їхньому локальному просторі (риг Tripo). */
+const FINGER_AXIS = new THREE.Vector3(1, 0, 0);
+const ikT = new THREE.Vector3();
+const ikS = new THREE.Vector3();
+const ikD = new THREE.Vector3();
+const ikP = new THREE.Vector3();
+const ikE = new THREE.Vector3();
+const ikH = new THREE.Vector3();
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z).normalize();
 
 /**
@@ -121,6 +159,108 @@ const THROW_KEYS = [
   { t: 1, dir: V(0.3, -0.95, -0.1), fore: V(0.15, -0.9, -0.4), twist: 0, bend: 0 },
 ]
 const smooth = (x: number) => x * x * (3 - 2 * x);
+
+/** Текстура вихору: білі закручені смуги різної товщини й прозорості на прозорому тлі. */
+let airTex: THREE.CanvasTexture | null = null;
+function airTexture() {
+  if (airTex) return airTex;
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 256;
+  const g = c.getContext('2d')!;
+  g.lineCap = 'round';
+  for (let i = 0; i < 46; i++) {
+    const y = Math.random() * 256;
+    const x = Math.random() * 512;
+    const len = 120 + Math.random() * 260;
+    g.strokeStyle = `rgba(255,255,255,${0.25 + Math.random() * 0.6})`;
+    g.lineWidth = 2 + Math.random() * 9;
+    g.beginPath();
+    g.moveTo(x, y);
+    // Хвилясті смуги — як потоки повітря; з перенесенням через край, щоб шов не було видно.
+    for (let k = 1; k <= 12; k++) {
+      const t = k / 12;
+      g.lineTo(x + len * t, y + Math.sin(t * Math.PI * 1.5 + i) * (10 + Math.random() * 4));
+    }
+    g.stroke();
+    if (x + len > 512) {
+      g.beginPath();
+      g.moveTo(x - 512, y);
+      for (let k = 1; k <= 12; k++) {
+        const t = k / 12;
+        g.lineTo(x - 512 + len * t, y + Math.sin(t * Math.PI * 1.5 + i) * 10);
+      }
+      g.stroke();
+    }
+  }
+  airTex = new THREE.CanvasTexture(c);
+  airTex.colorSpace = THREE.SRGBColorSpace;
+  airTex.wrapS = THREE.RepeatWrapping;
+  return airTex;
+}
+
+/** Повітряна куля кувирка (радіус 1): зовнішній і внутрішній шари вихору. */
+function makeAirBall() {
+  const g = new THREE.Group();
+  for (const [r, tint] of [
+    [1, 0xffffff],
+    [0.86, 0xdbe9ff],
+  ] as const) {
+    const m = new THREE.Mesh(
+      new THREE.SphereGeometry(r, 32, 20),
+      new THREE.MeshBasicMaterial({ map: airTexture(), color: tint, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }),
+    );
+    m.renderOrder = 3;
+    g.add(m);
+  }
+  return g;
+}
+/**
+ * Щелепа й кивок під час їжі за фазою ep (−1 — не їсть). jaw: <0 — рот ширше, >0 — закритий.
+ * Перед укусом рот широко відкривається, на укусі клацає, далі — жування до наступного.
+ */
+function chew(ep: number) {
+  if (ep < 0.2 || ep > 0.95) return { jaw: 0, nod: 0 };
+  const next = BITES.find((b) => b > ep - 0.005);
+  const last = [...BITES].reverse().find((b) => b <= ep);
+  if (next !== undefined && next - ep < 0.08) {
+    const o = smooth(1 - (next - ep) / 0.08);
+    return { jaw: -0.3 * o, nod: -0.3 * o };
+  }
+  if (last === undefined) return { jaw: 0, nod: 0 };
+  const c = Math.sin((ep - last) * EAT_DUR * Math.PI * 2 * 3.2);
+  return { jaw: 0.04 + c * 0.1, nod: c };
+}
+/** Скільки триває один «підхід» до пончика (підніс, три укуси, опустив), с. */
+const EAT_DUR = 2.8;
+/** Координати підібрані на зріст 4.6 м; FS — перерахунок на теперішній (2.85). */
+const FS = 2.85 / 4.6;
+const DONUT_SCALE = 1.6 * FS;
+/** Пінгвінатор (простір tilt, м): де кисті тримають пінгвіна й пончик і куди підносить пончик. */
+const FV = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z).multiplyScalar(FS);
+const FAT = {
+  /** Права кисть під пінгвіном: тримає його біля боку, притиснутим до пуза. */
+  handR: FV(1.0, 1.95, -0.62),
+  handL: FV(-1.2, 2.05, -0.45),
+  mouth: FV(0, 3.42, -0.66),
+  /**
+   * Пончик біля рота: кільце стоїть ребром до глядача спереду (обличчя видно), площиною вбік;
+   * центр — перед ротом, відкушений край — у роті. Кисть тримає кільце знизу.
+   */
+  donutEat: FV(-0.04, 3.3, -1.12),
+  handEat: FV(-0.42, 2.72, -1.05),
+  /** Кувирок: кисті обіймають коліна; центр кулі. */
+  hugR: FV(0.62, 1.35, -1.05),
+  hugL: FV(-0.62, 1.35, -1.05),
+  /** Радіус повітряної кулі (= висота її центру над землею). */
+  ball: 1.65 * FS,
+  /** Центр мас згорнутого тіла над ногами. */
+  bodyC: 2.05 * FS,
+};
+/** Щелепа (простір геометрії моделі): лінія рота, точка обертання біля вуха. */
+const JAW = { mouthY: 0.722, pivotX: -0.03, pivotY: 0.738 };
+/** Моменти укусів у циклі їжі (частка EAT_DUR). */
+const BITES = [0.36, 0.55, 0.74];
 const ASH_BLACK = new THREE.Color(0x0a0909);
 
 /** Частка кидка, де рука вже попереду й відпускає яйце. */
@@ -223,7 +363,27 @@ export class GltfCharacter implements CharacterView {
   /** Точка сопла в просторі tilt (для диму). */
   private exhaust: THREE.Vector3 | null = null;
 
-  constructor(gltf: GLTF, charId: CharId) {
+  /** Товстун: пінгвін у правій руці, пончик у лівій. */
+  private penguin: THREE.Object3D | null = null;
+  private donut: Donut | null = null;
+  private walkPh = 0;
+  /** Їсть: фаза 0…1 (−1 — не їсть), пауза до наступного разу, «рука біля рота» 0…1. */
+  private eatPh = -1;
+  private eatWait = 2;
+  private eatUp = 0;
+  private biteFlag = false;
+  private biteAt = new THREE.Vector3();
+  private bitesDone = 0;
+  private penguinPop = 1;
+  private biteJerk = 0;
+  idleEating?: boolean;
+  private rollK = 0;
+  private airBall: THREE.Group | null = null;
+  private rollQ = new THREE.Quaternion();
+  private jawU: { value: number } | null = null;
+  private jaw = 0;
+
+  constructor(gltf: GLTF, charId: CharId, props: { penguin?: THREE.Object3D | null } = {}) {
     this.cfg = MODEL_CFG[charId] ?? { facing: Math.PI };
     this.windup = this.cfg.throwDur ? this.cfg.throwDur * THROW_RELEASE : 0;
     this.kickWindup = this.cfg.kickDur ? this.cfg.kickDur * KICK_RELEASE : undefined;
@@ -231,7 +391,7 @@ export class GltfCharacter implements CharacterView {
     this.visualHeight = this.cfg.height ?? PLAYER.height;
     // Голова має «влучатися» по всій висоті моделі (разом із левітацією).
     this.hitHeight = this.visualHeight * 0.96 + (this.cfg.hover?.height ?? 0);
-    this.hitRadius = PLAYER.radius * (this.cfg.width ?? 1);
+    this.hitRadius = this.cfg.hitR ?? PLAYER.radius * (this.cfg.width ?? 1);
     this.model = cloneSkinned(gltf.scene);
     this.inner = new THREE.Group();
     this.inner.add(this.model);
@@ -296,6 +456,20 @@ export class GltfCharacter implements CharacterView {
     });
 
     if (this.cfg.bones) this.setupBones(this.cfg.bones);
+    if (this.cfg.fat) {
+      this.setupJaw();
+      if (props.penguin) {
+        this.penguin = props.penguin.clone(true);
+        this.penguin.scale.setScalar(this.cfg.fat.penguinSize);
+        this.tilt.add(this.penguin);
+      }
+      this.airBall = makeAirBall();
+      this.airBall.visible = false;
+      this.root.add(this.airBall);
+      this.donut = new Donut();
+      this.donut.root.scale.setScalar(DONUT_SCALE);
+      this.tilt.add(this.donut.root);
+    }
     if (this.cfg.aura) this.makeAura(this.cfg.aura);
 
     this.mixer = new THREE.AnimationMixer(this.model);
@@ -369,7 +543,18 @@ export class GltfCharacter implements CharacterView {
       const bone = this.model.getObjectByName(name) as THREE.Bone | undefined;
       if (!bone || !bone.parent) continue;
       const parentQ = rootInv.clone().multiply(bone.parent.getWorldQuaternion(new THREE.Quaternion()));
-      const child = bone.children.find((o) => (o as THREE.Bone).isBone);
+      // Наступна кістка ланцюжка — найдальша дочірня (у Tripo-рігу біля ліктя/коліна є допоміжні
+      // «twist»/«share»-кістки нульової довжини, за ними напрям не визначити).
+      let child: THREE.Object3D | undefined;
+      let far = -1;
+      for (const o of bone.children) {
+        if (!(o as THREE.Bone).isBone) continue;
+        const d = o.position.lengthSq();
+        if (d > far) {
+          far = d;
+          child = o;
+        }
+      }
       this.ctl[key] = { bone, bindQ: bone.quaternion.clone(), parentQ, parentQInv: parentQ.clone().invert(), child };
     }
   }
@@ -528,7 +713,8 @@ export class GltfCharacter implements CharacterView {
       this.tilt.position.y = -this.squash * 0.12;
     }
 
-    if (this.cfg.hover && this.cfg.bones && !this.current) this.ghostBones(a, dt, speedN, fwd, side, cel);
+    if (this.cfg.fat && this.cfg.bones) this.fatBones(a, dt, speedN, fwd, side, cel);
+    else if (this.cfg.hover && this.cfg.bones && !this.current) this.ghostBones(a, dt, speedN, fwd, side, cel);
     else if (this.cfg.bones && !this.current) {
       // Процедурні кістки: дихання, голова за прицілом, кидок правою рукою.
       const breathe = Math.sin(this.t * 2.2) * 0.035;
@@ -664,6 +850,342 @@ export class GltfCharacter implements CharacterView {
     this.aimBone('foreL', vb.copy(va).add(vc.set(0.1, 0.3 + cel * 0.6, -0.45 + trail * 0.3)).normalize());
   }
 
+
+  // ---------- Пінгвінатор: товстун з пінгвіном і пончиком ----------
+
+  /**
+   * Хода перевальцем (ноги кістками), права рука тримає пінгвіна й кидає його,
+   * ліва — пончик, який він час від часу підносить до рота й відкушує. Дзиґа — крутиться
+   * з розставленими руками. Кидок перериває їжу.
+   */
+  private fatBones(a: AnimInput, dt: number, speedN: number, fwd: number, side: number, cel: number) {
+    void side;
+    const tt = this.throwT;
+    const throwing = tt < 1;
+    // Кувирок: згортається в кулю (rollK) і робить повний оберт у бік руху.
+    const roll = a.roll;
+    this.rollK = damp(this.rollK, roll ? 1 : 0, roll ? 22 : 9, dt);
+    const rk = this.rollK;
+    if (roll) {
+      // Вісь — перпендикулярно до руху (up × напрям); кут — повний оберт, з розгоном і гальмуванням.
+      const k = roll.k;
+      const ang = (k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2) * Math.PI * 2;
+      vc.set(-roll.f, 0, -roll.r).normalize();
+      this.rollQ.setFromAxisAngle(vc, ang);
+      if (this.eatPh >= 0) {
+        this.eatPh = -1;
+        this.eatWait = 1.5;
+      }
+    } else this.rollQ.identity();
+
+    // Їжа: раз на кілька секунд, якщо не кидає й не крутиться.
+    if (this.eatPh < 0) {
+      // У грі час від часу їсть; на подіумі меню — лише тримає.
+      if (this.idleEating !== false && !throwing && rk < 0.1 && a.grounded) this.eatWait -= dt;
+      if (this.eatWait <= 0) {
+        this.eatPh = 0;
+        this.bitesDone = 0;
+        if (this.donut && this.donut.bites >= 7) this.donut.renew();
+      }
+    } else {
+      this.eatPh += dt / EAT_DUR;
+      const bites = BITES;
+      while (this.bitesDone < bites.length && this.eatPh >= bites[this.bitesDone]!) {
+        this.bitesDone++;
+        if (this.donut && this.donut.bites < 7) {
+          this.donut.bite();
+          this.biteFlag = true;
+          this.biteJerk = 1;
+          this.mouth(this.biteAt);
+        }
+      }
+      if (this.eatPh >= 1) {
+        this.eatPh = -1;
+        this.eatWait = 2.5 + Math.random() * 3;
+      }
+    }
+    const ep = this.eatPh;
+    const upT = ep < 0 ? 0 : smooth(THREE.MathUtils.clamp(ep / 0.2, 0, 1)) * (1 - smooth(THREE.MathUtils.clamp((ep - 0.8) / 0.2, 0, 1)));
+    this.eatUp = damp(this.eatUp, upT, 14, dt);
+
+    // Хода: ноги — маятник, тіло перевалюється з боку на бік.
+    this.walkPh += dt * (2 + speedN * 6.5);
+    const st = Math.sin(this.walkPh) * speedN * (1 - rk);
+    const kneeR = Math.max(0, -Math.cos(this.walkPh)) * speedN * 0.55;
+    const kneeL = Math.max(0, Math.cos(this.walkPh)) * speedN * 0.55;
+    // У кулі: стегна до пуза, коліна зігнуті до кінця.
+    this.pose('thighR', THREE.MathUtils.lerp(st * 0.5 * Math.sign(fwd || 1), 1.75, rk), 0, -0.25 * rk);
+    this.pose('thighL', THREE.MathUtils.lerp(-st * 0.5 * Math.sign(fwd || 1), 1.75, rk), 0, 0.25 * rk);
+    this.pose('shinR', THREE.MathUtils.lerp(-kneeR, -2.3, rk));
+    this.pose('shinL', THREE.MathUtils.lerp(-kneeL, -2.3, rk));
+
+    let lean = 0;
+    if (throwing) {
+      const [k0, k1, f] = keyAt(THROW_BODY, tt);
+      lean = THREE.MathUtils.lerp(k0.lean, k1.lean, f) * 0.5;
+    }
+    const laugh = Math.sin(this.t * 30) * cel;
+    this.tilt.position.set(0, Math.abs(Math.sin(this.walkPh)) * 0.1 * speedN * (1 - rk) - this.squash * 0.25 + Math.abs(laugh) * 0.08, 0);
+    this.tilt.rotation.set(
+      (this.recoil * 0.05 + lean - fwd * 0.05) * (1 - rk),
+      0,
+      (Math.cos(this.walkPh) * 0.07 * speedN + this.flinch * this.flinchDir * 0.06) * (1 - rk),
+    );
+    // Оберт кулі навколо її центру (а не ніг): зсуваємо tilt так, щоб центр лишався на місці; і трохи нижче —
+    // згорнутий, він менший і котиться по землі.
+    // Тіло в кулі трохи менше: більшість ховається у вихорі, назовні — то рука, то нога, то голова.
+    const bs = 1 - 0.22 * rk;
+    this.tilt.scale.setScalar(bs);
+    if (rk > 0.001) {
+      this.tilt.quaternion.premultiply(this.rollQ);
+      // Центр мас згорнутого тіла (у його власних координатах) — тут він і обертається, точно в центрі кулі.
+      vc.set(0, FAT.bodyC, -0.25 * FS).multiplyScalar(bs).applyQuaternion(this.tilt.quaternion);
+      vd.set(0, FAT.ball, 0).sub(vc);
+      this.tilt.position.lerp(vd, rk);
+    }
+    // Повітряна куля: два шари вихрових смуг, що крутяться разом із кувирком і ще й самі по собі.
+    const ab = this.airBall;
+    if (ab) {
+      ab.visible = rk > 0.03;
+      if (ab.visible) {
+        ab.position.set(0, FAT.ball, 0);
+        ab.scale.setScalar(FAT.ball * (0.6 + 0.4 * rk));
+        ab.quaternion.copy(this.rollQ);
+        const [outer, inner] = ab.children as THREE.Mesh[];
+        outer!.rotation.set(this.t * 3.1, this.t * 5.3, 0);
+        inner!.rotation.set(-this.t * 4.2, 0, this.t * 6.7);
+        (outer!.material as THREE.MeshBasicMaterial).opacity = 0.75 * rk;
+        (inner!.material as THREE.MeshBasicMaterial).opacity = 0.6 * rk;
+      }
+    }
+
+    const fl = this.flinch * this.flinchDir;
+    this.headYaw = damp(this.headYaw, Math.sin(this.t * 0.6) * 0.15 * (1 - speedN) * (1 - this.eatUp), 5, dt);
+    this.biteJerk = damp(this.biteJerk, 0, 10, dt);
+    // Жування: щелепа відкривається перед укусом, клацає на ньому й жує до наступного; голова в такт.
+    const { jaw, nod } = chew(this.eatPh);
+    this.jaw = damp(this.jaw, jaw, 30, dt);
+    if (this.jawU) this.jawU.value = this.jaw;
+    const curl = -0.55 * rk;
+    this.pose('spine', Math.sin(this.t * 2) * 0.025 + laugh * 0.04 + curl, fl * 0.15 * (1 - rk), 0);
+    this.pose('chest', (a.pitch * 0.15 + cel * 0.12) * (1 - rk) + curl, fl * 0.2 * (1 - rk), 0);
+    this.pose(
+      'head',
+      (a.pitch * 0.35 + cel * 0.4 + laugh * 0.1) * (1 - rk) - 0.6 * rk - nod * 0.09 * this.eatUp - this.biteJerk * 0.12,
+      (this.headYaw - fl * 0.25) * (1 - rk),
+      0,
+    );
+
+    // Права рука з пінгвіном: тримає збоку перед пузом; кидок — замах і ривок уперед; у дзизі — врізнобіч.
+    if (throwing) {
+      const [k0, k1, f] = keyAt(THROW_KEYS, tt);
+      va.copy(k0.dir).lerp(k1.dir, f);
+      vb.copy(k0.fore).lerp(k1.fore, f);
+      const aimW = Math.sin(Math.min(1, tt / 0.66) * Math.PI);
+      va.y += a.pitch * aimW * 0.8;
+      vb.y += a.pitch * aimW * 0.9;
+      this.aimBone('armR', va.normalize());
+      this.aimBone('foreR', vb.normalize());
+      // Наприкінці — плавно назад до пози «тримає пінгвіна».
+      if (tt > 0.62) this.ikArm('armR', 'foreR', ikT.copy(FAT.handR), 1, smooth((tt - 0.62) / 0.38));
+    } else this.ikArm('armR', 'foreR', ikT.copy(FAT.handR).setY(FAT.handR.y + cel * 1.2).lerp(FAT.hugR, rk), 1, 1);
+    // Ліва з пончиком: біля пуза → до рота (кисть точно туди, куди треба, — розрахунок по довжинах кісток).
+    ikT.copy(FAT.handL).lerp(FAT.handEat, this.eatUp).lerp(FAT.hugL, rk);
+    this.ikArm('armL', 'foreL', ikT, -1, 1);
+    // Пальці стискають пінгвіна й пончик.
+    // Кулак за спиною пінгвіна — щоб жоден палець не прорізався крізь нього.
+    this.grip('R_', 1.25);
+    this.grip('L_', 0.8);
+
+    this.placeProps(dt);
+  }
+
+  /** Пальці зігнуті «в кулак навколо предмета». prefix — 'R_' / 'L_'. */
+  private grip(prefix: string, k: number) {
+    if (!this.fingers) {
+      this.fingers = [];
+      this.model.traverse((o) => {
+        const m = /^([RL]_)(Index|Mid|Ring|Pinky|Thumb)(\d)$/.exec(o.name);
+        if (m) this.fingers!.push({ bone: o as THREE.Bone, bind: o.quaternion.clone(), side: m[1]!, thumb: m[2] === 'Thumb', seg: +m[3]! });
+      });
+    }
+    for (const f of this.fingers) {
+      if (f.side !== prefix) continue;
+      const ang = (f.thumb ? 0.9 : f.seg === 1 ? 0.95 : 0.85) * k;
+      qw.setFromAxisAngle(FINGER_AXIS, ang);
+      f.bone.quaternion.copy(f.bind).multiply(qw);
+    }
+  }
+  private fingers: { bone: THREE.Bone; bind: THREE.Quaternion; side: string; thumb: boolean; seg: number }[] | null = null;
+
+  /**
+   * Щелепи в моделі немає — робимо її у шейдері: вершини підборіддя й бороди (під лінією рота,
+   * спереду, прив'язані до голови) повертаються навколо точки біля вуха на кут jawU.
+   */
+  private setupJaw() {
+    this.model.traverse((o) => {
+      const mesh = o as THREE.SkinnedMesh;
+      if (!mesh.isSkinnedMesh) return;
+      const g = mesh.geometry;
+      if (!g.getAttribute('jawW')) {
+        const bones = mesh.skeleton.bones;
+        const ids = new Set(bones.map((b, i) => (/^(Head|NeckTwist0[12])$/.test(b.name) ? i : -1)).filter((i) => i >= 0));
+        const si = g.getAttribute('skinIndex');
+        const sw = g.getAttribute('skinWeight');
+        const pos = g.getAttribute('position');
+        const w = new Float32Array(pos.count);
+        const ss = (e0: number, e1: number, x: number) => {
+          const t = THREE.MathUtils.clamp((x - e0) / (e1 - e0), 0, 1);
+          return t * t * (3 - 2 * t);
+        };
+        for (let i = 0; i < pos.count; i++) {
+          let hw = 0;
+          for (let k = 0; k < 4; k++) if (ids.has(si.getComponent(i, k))) hw += sw.getComponent(i, k);
+          const y = pos.getY(i);
+          const x = pos.getX(i);
+          const z = Math.abs(pos.getZ(i));
+          w[i] = Math.min(1, hw * 1.5) * ss(JAW.mouthY + 0.004, JAW.mouthY - 0.016, y) * ss(-0.06, 0.02, x) * ss(0.2, 0.14, z);
+        }
+        g.setAttribute('jawW', new THREE.BufferAttribute(w, 1));
+      }
+      const u = { value: 0 };
+      this.jawU = u;
+      for (const m of this.materials) {
+        m.customProgramCacheKey = () => 'jaw';
+        m.onBeforeCompile = (sh) => {
+          sh.uniforms.jawAng = u;
+          sh.vertexShader = sh.vertexShader
+            .replace('#include <common>', '#include <common>\nattribute float jawW;\nuniform float jawAng;')
+            .replace(
+              '#include <begin_vertex>',
+              `#include <begin_vertex>
+              {
+                // Нижня щелепа з бородою: трохи повертається навколо точки біля вуха й опускається.
+                float ja = jawAng * jawW * 1.4;
+                vec2 d = transformed.xy - vec2(${JAW.pivotX.toFixed(3)}, ${JAW.pivotY.toFixed(3)});
+                float c = cos(ja), s = sin(ja);
+                transformed.xy = vec2(${JAW.pivotX.toFixed(3)}, ${JAW.pivotY.toFixed(3)}) + vec2(d.x * c - d.y * s, d.x * s + d.y * c);
+                transformed.y += jawAng * jawW * 0.11;
+              }`,
+            );
+        };
+        m.needsUpdate = true;
+      }
+    });
+  }
+
+  /**
+   * Дволанкова рука (плече → лікоть → кисть): ставить кисть у точку target (простір tilt).
+   * side: 1 — права, −1 — ліва (лікоть дивиться назовні й донизу). w — наскільки застосувати (0…1).
+   */
+  private ikArm(arm: string, fore: string, target: THREE.Vector3, side: number, w: number) {
+    const ca = this.ctl[arm];
+    const cf = this.ctl[fore];
+    if (!ca?.child || !cf?.child || w <= 0) return;
+    // Довжини — з bind-пози (раз).
+    const len = (this.ikLen[arm] ??= (() => {
+      ca.bone.quaternion.copy(ca.bindQ);
+      cf.bone.quaternion.copy(cf.bindQ);
+      this.root.updateWorldMatrix(true, true);
+      const s0 = ca.bone.getWorldPosition(new THREE.Vector3());
+      const e0 = cf.bone.getWorldPosition(new THREE.Vector3());
+      const h0 = cf.child!.getWorldPosition(new THREE.Vector3());
+      const k = 1 / this.root.getWorldScale(new THREE.Vector3()).x;
+      return [s0.distanceTo(e0) * k, e0.distanceTo(h0) * k] as [number, number];
+    })());
+    const [L1, L2] = len;
+    this.tilt.updateWorldMatrix(true, false);
+    ca.bone.updateWorldMatrix(true, false);
+    const S = this.tilt.worldToLocal(ca.bone.getWorldPosition(ikS));
+    const D = ikD.copy(target).sub(S);
+    const d = THREE.MathUtils.clamp(D.length(), Math.abs(L1 - L2) + 0.01, L1 + L2 - 0.01);
+    D.normalize();
+    const along = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
+    const h = Math.sqrt(Math.max(0, L1 * L1 - along * along));
+    // Лікоть — назовні, донизу й трохи назад.
+    const pole = ikP.set(side * 0.8, -1, 0.35);
+    pole.addScaledVector(D, -pole.dot(D)).normalize();
+    const E = ikE.copy(S).addScaledVector(D, along).addScaledVector(pole, h);
+    const H = ikH.copy(S).addScaledVector(D, d);
+    // Напрями з простору tilt — у простір персонажа (root), де працює aimBone.
+    // Власні вектори: aimBone користується спільними тимчасовими va/vb.
+    const up = E.clone().sub(S).normalize().applyQuaternion(this.tilt.quaternion);
+    const fo = H.clone().sub(E).normalize().applyQuaternion(this.tilt.quaternion);
+    if (w < 1) {
+      this.blendAim(arm, up, w);
+      this.blendAim(fore, fo, w);
+    } else {
+      this.aimBone(arm, up);
+      this.aimBone(fore, fo);
+    }
+  }
+  private ikLen: Record<string, [number, number]> = {};
+
+  /** Плавно довертає кістку від поточної пози до напрямку dir (частка w). */
+  private blendAim(key: string, dir: THREE.Vector3, w: number) {
+    const c = this.ctl[key];
+    if (!c) return;
+    const before = c.bone.quaternion.clone();
+    this.aimBone(key, dir);
+    c.bone.quaternion.copy(before.slerp(c.bone.quaternion, w));
+  }
+
+  /** Пінгвін і пончик — у кистях (позиції кісток щокадру, простір tilt). */
+  private placeProps(dt: number) {
+    if (!this.penguin && !this.donut) return;
+    this.root.updateMatrixWorld(true);
+    const handR = this.hand;
+    if (this.penguin && handR) {
+      // Після вильоту пінгвіна в руці порожньо, наприкінці кидка з'являється новий.
+      const flying = this.throwT >= THROW_RELEASE && this.throwT < 0.95;
+      this.penguinPop = flying ? 0 : Math.min(1, this.penguinPop + dt / 0.25);
+      const k = this.penguinPop;
+      this.penguin.visible = k > 0.01;
+      this.tilt.worldToLocal(handR.getWorldPosition(va));
+      // Пінгвін сидить на долоні: низ — у кисті, бік притиснутий до пуза, дивиться вперед і трохи назовні.
+      // Під час кидка — тримається за кисть і перекидається разом із нею.
+      const throwing = this.throwT < THROW_RELEASE;
+      this.penguin.position.copy(va).add(vb.set(-0.22, -0.1, -0.62).multiplyScalar(FS));
+      // Модель пінгвіна дивиться в +X — повертаємо дзьобом уперед і трохи назовні.
+      this.penguin.rotation.set(0, Math.PI / 2 - 0.4, throwing ? this.throwT * 2.4 : -0.08, 'YXZ');
+      const sc = (this.cfg.fat?.penguinSize ?? 1) * (k < 1 ? 1 - Math.pow(1 - k, 3) : 1);
+      this.penguin.scale.setScalar(sc);
+    }
+    const handL = this.ctl.handL?.bone;
+    if (this.donut && handL) {
+      // Тримає перед собою (кільце дивиться вперед) → біля рота: центр точно в FAT.donutEat,
+      // відкушений край повернутий до рота; на укусі — ривок до рота.
+      this.tilt.worldToLocal(handL.getWorldPosition(va));
+      const hold = vb.copy(va).add(vc.set(0.05, 0.12, -0.42).multiplyScalar(FS));
+      const eat = vc.copy(FAT.donutEat).lerp(FAT.mouth, this.biteJerk * 0.15);
+      const e = this.eatUp;
+      this.donut.root.position.copy(hold).lerp(eat, e);
+      // Напрям від центру пончика до рота — у площині кільця (після повороту на 90° навколо Y): y = sinφ, z = −cosφ.
+      const toMouth = Math.atan2(FAT.mouth.y - FAT.donutEat.y, -(FAT.mouth.z - FAT.donutEat.z));
+      const holdZ = Math.PI * 0.5 - this.donut.biteAngle;
+      const eatZ = toMouth - this.donut.biteAngle;
+      this.donut.root.rotation.set(0, (Math.PI / 2) * e, holdZ + (eatZ - holdZ) * e);
+      this.donut.root.visible = this.donut.bites < 7 || this.eatPh >= 0;
+    }
+  }
+
+  /** Точка рота (світові координати). */
+  private mouth(out: THREE.Vector3) {
+    const h = this.ctl.head?.bone;
+    if (!h) return out.set(0, this.visualHeight * 0.8, 0).applyMatrix4(this.root.matrixWorld);
+    this.root.updateWorldMatrix(true, true);
+    h.getWorldPosition(out);
+    const fwd = vb.set(0, -0.35, -0.5).applyQuaternion(this.root.quaternion);
+    return out.add(fwd);
+  }
+
+  popBite(out: THREE.Vector3) {
+    if (!this.biteFlag) return false;
+    this.biteFlag = false;
+    out.copy(this.biteAt);
+    return true;
+  }
+
   /** Повертає кістку (від bind-пози) так, щоб вона дивилась у напрямку `dir` (простір персонажа). */
   private aimBone(key: string, dir: THREE.Vector3) {
     const c = this.ctl[key];
@@ -710,6 +1232,11 @@ export class GltfCharacter implements CharacterView {
       return;
     }
     this.throwT = 0;
+    // Кидає пінгвіна — пончик опускає.
+    if (this.eatPh >= 0) {
+      this.eatPh = -1;
+      this.eatWait = 2.5 + Math.random() * 2;
+    }
     this.overlay('shoot', 0.7);
   }
   hit() {
@@ -833,6 +1360,15 @@ export class GltfCharacter implements CharacterView {
       }
     }
     if (this.puddle) this.puddle.visible = false;
+    this.rollK = 0;
+    this.tilt.scale.setScalar(1);
+    if (this.airBall) this.airBall.visible = false;
+    this.jaw = 0;
+    this.rollQ.identity();
+    this.eatPh = -1;
+    this.eatUp = 0;
+    this.penguinPop = 1;
+    this.donut?.renew();
     for (const k of Object.keys(this.ctl)) this.pose(k, 0);
     this.mixer.stopAllAction();
     this.current = null;
@@ -842,6 +1378,7 @@ export class GltfCharacter implements CharacterView {
     this.root.updateWorldMatrix(true, true);
     // Ширяючий кидає з кисті — яйце вилітає рівно з руки.
     if (this.hand && this.cfg.hover) return this.hand.getWorldPosition(out);
+    if (this.penguin) return this.penguin.getWorldPosition(out);
     if (this.hand) {
       this.hand.getWorldPosition(out);
       const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.root.quaternion);

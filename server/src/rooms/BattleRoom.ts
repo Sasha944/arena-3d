@@ -23,6 +23,18 @@ import {
   MSG_SNAP,
   MSG_START,
   MSG_TEAM,
+  MSG_GOAL,
+  MatchRules,
+  matchKind,
+  cleanGoal,
+  DEFAULT_GOAL,
+  SPIN,
+  canSpin,
+  newSpin,
+  stepSpin,
+  rollInput,
+  rollDir,
+  type SpinState,
   SNAP_RATE,
   TICK_DT,
   TICK_RATE,
@@ -69,6 +81,9 @@ interface Fighter {
   deaths: number;
   respawnIn: number;
   life: number;
+  /** Суперсила «дзиґа» (Пінгвінатор) і коли кого востаннє зачепило. */
+  spin: SpinState;
+  spinHit: Map<string, number>;
 }
 
 interface Shot {
@@ -82,6 +97,7 @@ interface Shot {
 const HITBOX: Partial<Record<CharId, { h: number; r: number }>> = {
   sanych: { h: 2.26, r: 0.38 },
   lysyi: { h: 2.77, r: 0.42 },
+  dykyi: { h: 2.75, r: 0.65 },
 };
 const BOT_SCALE = DAMAGE.botPercent / 100;
 /** Запас на лаг: постріл приймаємо трохи раніше кулдауну. */
@@ -89,7 +105,7 @@ const CD_SLACK = 0.8;
 /** Скільки після удару ногою чекати до наступного пострілу (як на клієнті). */
 const KICK_CD = 0.5;
 
-const PLAYABLE: CharId[] = ['sanych', 'lysyi'];
+const PLAYABLE: CharId[] = ['sanych', 'lysyi', 'dykyi'];
 const MAX_QUEUE = 30;
 /** Після скількох тактів без вводу боєць зупиняється (0.25 с). */
 const STARVE_TICKS = 15;
@@ -113,12 +129,16 @@ export class BattleRoom extends Room {
   private shotId = 0;
   private time = 0;
   private score = { red: 0, blue: 0 };
+  /** До скількох вбивств / раундів (обирає господар у лобі). */
+  private goal = DEFAULT_GOAL.kills;
+  private rules: MatchRules | null = null;
 
   onCreate(opts: Partial<JoinOptions> = {}) {
     this.mode = opts.mode === '2v2' ? '2v2' : '1v1';
     const per = this.mode === '2v2' ? 2 : 1;
     this.maxClients = per * 2;
     for (const team of ['red', 'blue'] as Team[]) for (let i = 0; i < per; i++) this.slots.push({ team, id: null });
+    this.goal = DEFAULT_GOAL[matchKind(this.mode)];
 
     this.onMessage(MSG_INPUT, (client: Client, batch: NetInput[]) => {
       const f = this.fighters.get(client.sessionId);
@@ -145,6 +165,11 @@ export class BattleRoom extends Room {
     this.onMessage(MSG_FIRE, (client: Client, raw: NetFire) => {
       const f = this.fighters.get(client.sessionId);
       if (f) this.playerFire(f, raw);
+    });
+    this.onMessage(MSG_GOAL, (client: Client, n: number) => {
+      if (this.phase !== 'lobby' || client.sessionId !== this.host) return;
+      this.goal = cleanGoal(n, matchKind(this.mode));
+      this.sendLobby();
     });
     this.onMessage(MSG_START, (client: Client) => {
       if (this.phase !== 'lobby' || client.sessionId !== this.host) return;
@@ -186,7 +211,7 @@ export class BattleRoom extends Room {
       const f = s.id ? this.fighters.get(s.id) : undefined;
       return { team: s.team, id: f?.id ?? null, name: f?.name ?? '', charId: f?.charId ?? null, bot: !!f?.bot };
     });
-    return { phase: this.phase, mode: this.mode, host: this.host, slots };
+    return { phase: this.phase, mode: this.mode, goal: this.goal, host: this.host, slots };
   }
 
   private sendLobby() {
@@ -202,6 +227,8 @@ export class BattleRoom extends Room {
       this.fighters.set(id, makeFighter(id, getChar(charId).name, charId, s.team, new BotBrain()));
       s.id = id;
     }
+    this.rules = new MatchRules(matchKind(this.mode), this.goal);
+    this.score = this.rules.score;
     for (const f of this.fighters.values()) this.spawn(f);
     this.phase = 'battle';
     // Під час бою нових не пускаємо.
@@ -228,11 +255,20 @@ export class BattleRoom extends Room {
     f.hp = 100;
     f.alive = true;
     f.life++;
+    f.spin.t = 0;
+    f.spin.dir = 0;
   }
 
   private step() {
-    if (this.phase !== 'battle') return;
+    if (this.phase !== 'battle' || !this.rules) return;
+    const rules = this.rules;
     this.tick++;
+    const snap = () => {
+      if (this.tick % Math.round(TICK_RATE / SNAP_RATE) === 0)
+        this.broadcast(MSG_SNAP, { t: this.tick, fighters: [...this.fighters.values()].map(pack), score: this.score, m: rules.snapshot() });
+    };
+    // Матч скінчився — світ стоїть, лише нагадуємо підсумок.
+    if (rules.phase === 'over') return snap();
     this.time += TICK_DT;
     for (const f of this.fighters.values()) {
       const i = f.bot ? this.botInput(f) : this.humanInput(f);
@@ -241,19 +277,33 @@ export class BattleRoom extends Room {
       if (!f.alive) {
         // Мертвий лише падає; відроджується через RESPAWN_DELAY.
         stepFighter(f.s, f.fly, f.charId, { forward: 0, right: 0, jump: false, yaw: f.yaw }, TICK_DT, ARENA.boxes, { ceiling: ARENA.flyCeiling });
+        // У раундах мертві чекають наступного раунду.
+        if (!rules.respawns) continue;
         f.respawnIn -= TICK_DT;
         if (f.respawnIn <= 0) this.spawn(f);
         continue;
       }
-      stepFighter(f.s, f.fly, f.charId, { forward: i.f, right: i.r, jump: i.j, yaw: i.yaw }, TICK_DT, ARENA.boxes, {
+      if (canSpin(f.charId)) stepSpin(f.spin, i.sp ?? 0, TICK_DT);
+      const spinning = f.spin.t > 0;
+      stepFighter(f.s, f.fly, f.charId, rollInput(f.spin, { forward: i.f, right: i.r, jump: i.j, yaw: i.yaw }), TICK_DT, ARENA.boxes, {
         ceiling: ARENA.flyCeiling,
-        speedFactor: f.bot ? BOT.speedFactor : 1,
+        speedFactor: (f.bot ? BOT.speedFactor : 1) * (spinning ? SPIN.speed : 1),
       });
+      if (spinning) this.spinHits(f);
       if (f.s.pos.y < -10) this.kill(f, null, 0, 0);
     }
     this.stepShots();
-    if (this.tick % Math.round(TICK_RATE / SNAP_RATE) === 0)
-      this.broadcast(MSG_SNAP, { t: this.tick, fighters: [...this.fighters.values()].map(pack), score: this.score });
+    const alive = { red: 0, blue: 0 };
+    for (const f of this.fighters.values()) if (f.alive) alive[f.team]++;
+    const ev = rules.step(TICK_DT, alive);
+    if (ev === 'newRound') {
+      // Новий раунд: снаряди геть, усі знову на своїх точках з повним здоров'ям.
+      this.shots.length = 0;
+      for (const f of this.fighters.values()) f.s.pos = { x: 1e4, y: 0, z: 1e4 }; // щоб розставити заново, а не «подалі від старих місць»
+      for (const f of this.fighters.values()) this.spawn(f);
+    }
+    if (ev === 'over') console.log(`[room ${this.roomId}] кінець: ${this.score.red}:${this.score.blue}`);
+    snap();
   }
 
   // ---------- Бій ----------
@@ -266,7 +316,7 @@ export class BattleRoom extends Room {
 
   /** Постріл гравця: віримо лише напряму; звідки, як часто й наскільки сильно — перевіряємо самі. */
   private playerFire(f: Fighter, raw: NetFire) {
-    if (this.phase !== 'battle' || !f.alive || !raw) return;
+    if (this.phase !== 'battle' || !f.alive || !raw || f.spin.t > 0) return;
     const nums = [raw.x, raw.y, raw.z, raw.dx, raw.dy, raw.dz];
     if (!nums.every((v) => typeof v === 'number' && Number.isFinite(v))) return;
     const w = WEAPONS[getChar(f.charId).weapon];
@@ -381,16 +431,28 @@ export class BattleRoom extends Room {
     if (killed) this.kill(victim, shooter, dx / hl, dz / hl, false);
   }
 
+  /** Кувирок: б'є й відкидає того, в кого влетів (кожного — раз за кувирок). */
+  private spinHits(f: Fighter) {
+    for (const o of this.fighters.values()) {
+      if (o === f || !o.alive || o.team === f.team) continue;
+      const dx = o.s.pos.x - f.s.pos.x;
+      const dz = o.s.pos.z - f.s.pos.z;
+      const r = SPIN.radius + (HITBOX[o.charId]?.r ?? 0.4);
+      if (dx * dx + dz * dz > r * r || Math.abs(o.s.pos.y - f.s.pos.y) > 3.5) continue;
+      if ((f.spinHit.get(o.id) ?? -1) > this.time) continue;
+      f.spinHit.set(o.id, this.time + SPIN.hitEvery);
+      this.damage(f, o, SPIN.damage * (f.bot ? BOT_SCALE : 1), dx || 0.01, dz, SPIN.knock, false);
+    }
+  }
+
   private kill(victim: Fighter, killer: Fighter | null, dx: number, dz: number, announce = true) {
     if (!victim.alive) return;
     victim.alive = false;
     victim.hp = 0;
     victim.deaths++;
     victim.respawnIn = RESPAWN_DELAY;
-    if (killer && killer !== victim) {
-      killer.kills++;
-      this.score[killer.team]++;
-    }
+    if (killer && killer !== victim) killer.kills++;
+    this.rules?.onKill(victim.team, killer?.team ?? null);
     // Падіння з карти — окреме повідомлення (влучання вже розіслане в damage).
     if (announce) this.broadcast(MSG_HIT, { victim: victim.id, shooter: killer?.id ?? null, amount: 0, hp: 0, killed: true, dx, dz, splash: false } satisfies NetHit);
   }
@@ -402,11 +464,13 @@ export class BattleRoom extends Room {
       f.last = inp;
       f.ack = inp.seq;
       f.starve = 0;
+      return inp;
     } else if (++f.starve > STARVE_TICKS) {
       // Довго без вводу — зупиняємо, а не повторюємо останнє натискання вічно.
       f.last = { ...f.last, f: 0, r: 0, j: false };
     }
-    return f.last;
+    // Повтор останнього вводу — без повторного «подвійного натискання».
+    return { ...f.last, sp: 0 };
   }
 
   /** Бот: той самий «мозок», що й у грі офлайн. Поки що лише ходить і полює (стрільба — далі). */
@@ -434,13 +498,15 @@ export class BattleRoom extends Room {
       if (f.flyBurst > 0) jump = true;
     }
     brain.fireT -= TICK_DT;
-    if (f.alive && target && sees && BOT.canShoot) {
+    if (f.alive && target && sees && BOT.canShoot && f.spin.t <= 0) {
       if (brain.fireT <= 0 && this.time >= f.nextShot) {
         brain.fireT = BOT.fireIntervalMin + Math.random() * (BOT.fireIntervalMax - BOT.fireIntervalMin);
         this.botFire(f, target);
       }
     }
-    return { seq: 0, f: i.forward, r: i.right, j: jump, yaw: i.yaw, pitch: i.pitch };
+    // Кувирок уперед, на ворога: коли шкала повна і він близько.
+    const sp = canSpin(f.charId) && f.spin.charge >= 1 && !!target && sees && Math.hypot(target.s.pos.x - f.s.pos.x, target.s.pos.z - f.s.pos.z) < 7 ? 1 : 0;
+    return { seq: 0, f: i.forward, r: i.right, j: jump, yaw: i.yaw, pitch: i.pitch, sp };
   }
 
   /** Бот цілиться в груди з поправкою на рух цілі й випадковим промахом — як офлайн. */
@@ -502,6 +568,8 @@ function makeFighter(id: string, name: string, charId: CharId, team: Team, bot: 
     deaths: 0,
     respawnIn: 0,
     life: 0,
+    spin: newSpin(),
+    spinHit: new Map(),
   };
 }
 
@@ -532,6 +600,9 @@ function pack(f: Fighter): NetFighter {
     k: f.kills,
     d: f.deaths,
     life: f.life,
+    sp: f.spin.t,
+    sc: f.spin.charge,
+    sd: f.spin.dir,
   };
 }
 
@@ -547,5 +618,6 @@ function sanitize(raw: unknown): NetInput | null {
     j: r.j === true,
     yaw: num(r.yaw, -1e6, 1e6),
     pitch: num(r.pitch, CAMERA.minPitch, CAMERA.maxPitch),
+    sp: rollDir(r.sp),
   };
 }

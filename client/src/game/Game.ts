@@ -28,14 +28,15 @@ import {
   type NetHit,
   type Team,
   type Vec3,
-  type WeaponDef, DAMAGE } from '@arena/shared';
+  type WeaponDef, DAMAGE, SPIN, canSpin, newSpin, stepSpin, rollInput, rollDir, ROLL_VEC, type SpinState, MatchRules, matchKind, type MatchEvent, type NetMatch } from '@arena/shared';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { BlockCharacter } from '../characters/BlockCharacter';
 import type { CharacterView } from '../characters/CharacterView';
 import { GltfCharacter } from '../characters/GltfCharacter';
 import { makeItem } from '../characters/items';
 import { loadFirst, loadGlb } from '../characters/loadModel';
-import { Menu, type MatchConfig } from './Menu';
+import { Feathers } from './Feathers';
+import { Menu, savedGoal, type MatchConfig } from './Menu';
 import { Tutorial } from './Tutorial';
 import { Net } from './Net';
 import { Sfx } from './Audio';
@@ -77,6 +78,9 @@ interface Actor {
   remote?: { buf: { at: number; f: NetFighter }[] };
   /** Онлайн: номер «життя» з сервера (зміна = відродився). */
   netLife?: number;
+  /** Суперсила «дзиґа» (Пінгвінатор) і коли кого востаннє зачепило. */
+  spin: SpinState;
+  spinHit: Map<Actor, number>;
 }
 
 /** Пауза між вбивством і фразою вбивці, с. */
@@ -102,6 +106,18 @@ interface LiveProjectile {
 
 /** Через скільки секунд польоту яйце точно вилупиться (або раніше — поруч із ціллю). */
 const HATCH_AT = 0.55;
+/** Модель пінгвіна (Tripo) уже дивиться дзьобом у −Z (наш «перед»). */
+const PENGUIN_FACING = 0;
+/** Пінгвін у руці й у польоті — однакового розміру, м. */
+const PENGUIN_SIZE = 1.4;
+/**
+ * Поза пінгвіна в польоті (у системі снаряда після lookAt: −Z — куди летить, +Y — угору):
+ * стоїть «рівно» — ногами донизу, дзьобом уперед (модель дивиться в +X → повертаємо на 90° навколо Y),
+ * трохи нахилений уперед, і махає ластами.
+ */
+const PENGUIN_FLY_Q = new THREE.Quaternion()
+  .setFromAxisAngle(new THREE.Vector3(1, 0, 0), -0.35)
+  .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2));
 /** Як часто Чорний маг б'є яйце ногою замість кидка рукою. */
 const KICK_CHANCE = 0.1;
 /** Заряджений удар ногою: скільки тримати до повної шкали, с; з якого моменту тиск — це вже заряд. */
@@ -118,6 +134,51 @@ const FLAP_HZ = 4.5;
 
 /** На скільки в минуле малюємо інших гравців онлайн (2 знімки при 20/с). */
 const NET_DELAY_MS = 100;
+
+/**
+ * Крила пінгвіна (у моделі одна сітка без кісток): вершини ласт по боках тулуба повертаються
+ * назовні-вгору навколо «плеча» на кут flap. Координати — у просторі геометрії моделі (висота 0…1, ширина по Z).
+ */
+function penguinWings(mat: THREE.Material, flap: { value: number }) {
+  mat.customProgramCacheKey = () => 'pflap';
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uWing = flap;
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nuniform float uWing;').replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+      {
+        float sz = transformed.z < 0.0 ? -1.0 : 1.0;
+        float ww = smoothstep(0.24, 0.32, abs(transformed.z)) * smoothstep(0.1, 0.22, transformed.y) * (1.0 - smoothstep(0.6, 0.7, transformed.y));
+        vec2 d = vec2(transformed.z - sz * 0.25, transformed.y - 0.63);
+        float a = sz * uWing * ww;
+        float c = cos(a), s = sin(a);
+        transformed.zy = vec2(sz * 0.25, 0.63) + vec2(d.x * c - d.y * s, d.x * s + d.y * c);
+      }`,
+    );
+  };
+  // Текстура від Tripo бліда: темне — темніше, біле — біліше, щоб пінгвін був чорно-білим, а не сірим.
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, r) => {
+    prev.call(mat, sh, r);
+    sh.fragmentShader = sh.fragmentShader.replace(
+      '#include <map_fragment>',
+      `#include <map_fragment>
+      diffuseColor.rgb = clamp((diffuseColor.rgb - 0.42) * 1.55 + 0.42, 0.0, 1.0);
+      diffuseColor.rgb = mix(vec3(dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114))), diffuseColor.rgb, 1.35);`,
+    ).replace(
+      '#include <emissivemap_fragment>',
+      // Підсвітка (щоб на нічній площі пінгвін не тонув у темряві) — з тим самим контрастом, а не сірою плямою.
+      `#include <emissivemap_fragment>
+      {
+        vec3 e = totalEmissiveRadiance / max(emissive, vec3(0.0001));
+        e = clamp((e - 0.42) * 1.7 + 0.42, 0.0, 1.0);
+        e = mix(vec3(dot(e, vec3(0.299, 0.587, 0.114))), e, 1.4);
+        totalEmissiveRadiance = e * e * emissive;
+      }`,
+    );
+  };
+  mat.needsUpdate = true;
+}
 
 function propModel(gltf: { scene: THREE.Object3D }, size: number) {
   const o = gltf.scene.clone(true);
@@ -162,6 +223,11 @@ export class Game {
   private player!: Actor;
   private boxes = ARENA.boxes;
   private score: Record<Team, number> = { red: 0, blue: 0 };
+  /** Правила матчу (до N вбивств / раундів); null — без ліміту (навчання). Онлайн рахує сервер, тут — лише для підписів. */
+  private rules: MatchRules | null = null;
+  private lastCfg: MatchConfig | null = null;
+  /** Останній стан матчу від сервера (щоб помітити зміну раунду / кінець). */
+  private netMatch: NetMatch | null = null;
   private playing = false;
   private play: () => void = () => {};
   private tutorial: Tutorial | null = null;
@@ -184,8 +250,16 @@ export class Game {
   private eggModel: THREE.Group | null = null;
   private chickModel: THREE.Group | null = null;
   private flamingoModel: THREE.Group | null = null;
+  /** Пінгвін Пінгвінатора — у руці й у польоті. */
+  private penguinModel: THREE.Group | null = null;
+  private feathers!: Feathers;
+  private time = 0;
   /** Кут змаху крил фламінго (рад), спільний для всіх у польоті. */
   private flapU = { value: 0 };
+  /** Ласти пінгвіна: у руці (ледь) і в польоті (щосили). */
+  private wingIdle = { value: 0 };
+  private wingFly = { value: 0 };
+  private penguinFlyMat: THREE.Material | null = null;
   private flapT = 0;
   private flapPrev = 0;
   private tmpD = new THREE.Vector3();
@@ -249,6 +323,8 @@ export class Game {
     root.appendChild(this.renderer.domElement);
     this.rig = new CameraRig(window.innerWidth / window.innerHeight);
     this.effects = new Effects(this.scene);
+    this.feathers = new Feathers(this.scene);
+    this.feathers.groundAt = (x, z, y) => this.groundUnder(this.tmpD.set(x, y, z));
     this.input = new Input(this.renderer.domElement);
     this.hud = new Hud(root);
 
@@ -290,13 +366,18 @@ export class Game {
     this.play = play;
     this.hud.onPlayClick(play);
     this.hud.onMenuClick(() => this.toMenu());
+    this.hud.onAgainClick(() => {
+      if (!this.lastCfg || this.net) return;
+      this.startMatch(this.lastCfg);
+      this.play();
+    });
     this.hud.showOverlay(false);
     this.renderer.domElement.addEventListener('click', () => {
       if (!touch && !this.input.locked && !this.menu.visible) play();
     });
     this.input.onLockChange = (locked) => {
       this.playing = locked;
-      this.hud.showOverlay(!locked && !this.menu.visible && !this.tutorial?.cardOpen);
+      this.hud.showOverlay(!locked && !this.menu.visible && !this.tutorial?.cardOpen && this.rules?.phase !== 'over');
     };
     // Головне меню: повністю закриває арену, поки не почнеться бій.
     this.menu = new Menu(root, (id, team) => this.makeView(id, team), (cfg) => {
@@ -313,6 +394,24 @@ export class Game {
     // Зала Ради лишилась (buildWorld) — карту перемикає ARENA у shared/src/maps.ts.
     this.world = ARENA.id === 'maidan' ? buildMaidan(this.scene, ARENA, this.renderer.domElement.parentElement ?? document.body, { noSnow: this.gpuSafe }) : buildWorld(this.scene, ARENA);
 
+    // Пінгвін Пінгвінатора — потрібен ще до створення героїв (він тримає його в руці).
+    const penguinG = await loadGlb('models/penguin.glb');
+    if (penguinG) {
+      this.penguinModel = propModel(penguinG, 1);
+      this.penguinModel.children[0]!.rotation.y = PENGUIN_FACING;
+      // Не «засвічувати» текстуру підсвіткою — тоді пінгвін сірий; чорна спина й білий живіт мають бути контрастні.
+      this.penguinModel.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const m = mesh.material as THREE.MeshStandardMaterial;
+        m.emissiveIntensity = 0.5;
+        m.roughness = 0.55;
+        // У руці — ледь ворушить ластами; у польоті — свій матеріал, що махає щосили.
+        this.penguinFlyMat = m.clone();
+        penguinWings(m, this.wingIdle);
+        penguinWings(this.penguinFlyMat, this.wingFly);
+      });
+    }
     // .glb для кожного персонажа: models/<id>.glb → models/character.glb → блокова модель.
     await Promise.all(
       CHARACTERS.map(async (c) => {
@@ -408,7 +507,7 @@ export class Game {
 
   private makeView(charId: CharId, team: Team): CharacterView {
     const gltf = this.models.get(charId);
-    return gltf ? new GltfCharacter(gltf, charId) : new BlockCharacter(charId, team);
+    return gltf ? new GltfCharacter(gltf, charId, { penguin: this.penguinModel }) : new BlockCharacter(charId, team);
   }
 
   /** Новий бій з меню: прибираємо всіх і розставляємо обраних бійців. */
@@ -428,9 +527,15 @@ export class Game {
     for (const h of this.handEggs.values()) this.scene.remove(h.mesh);
     this.handEggs.clear();
     this.timers.length = 0;
-    this.score = { red: 0, blue: 0 };
+    this.rules = cfg.goal ? new MatchRules(matchKind(cfg.mode), cfg.goal) : null;
+    this.score = this.rules?.score ?? { red: 0, blue: 0 };
+    this.lastCfg = cfg;
+    this.netMatch = null;
+    this.hud.showResult(null);
     this.hud.setScore(0, 0);
     this.world.setVote(0, 0);
+    this.matchNote();
+    if (this.rules) this.roundIntro();
 
     this.selected = cfg.me;
     this.player = this.spawnActor('player', 'Ти', opts.team ?? 'red', cfg.me, null);
@@ -515,6 +620,7 @@ export class Game {
       code: code ?? '…',
       link: '',
       team: (t: Team) => this.net?.team(t),
+      goal: (n: number) => this.net?.goal(n),
       start: () => this.net?.start(),
       leave: () => {
         this.leaveNet();
@@ -536,6 +642,8 @@ export class Game {
       return;
     }
     this.net = net;
+    // Своя кімната — одразу ставимо ліміт, який господар обирав минулого разу.
+    if (!code && mode) net.goal(savedGoal(matchKind(mode)));
     this.menu.joinCode = null;
     history.replaceState(null, '', `${location.pathname}?room=${net.code}`);
     api.code = net.code;
@@ -562,7 +670,7 @@ export class Game {
     const me = l.slots.find((x) => x.id === net?.id);
     if (!net || !me?.charId) return;
     this.onlineBattle = true;
-    this.startMatch({ mode: l.mode, me: me.charId, allies: [], enemies: [] }, { keepNet: true, team: me.team });
+    this.startMatch({ mode: l.mode, me: me.charId, allies: [], enemies: [], goal: l.goal }, { keepNet: true, team: me.team });
     this.player.s.name = me.name;
     this.refreshNetHud();
     this.play();
@@ -645,6 +753,10 @@ export class Game {
       const a = f.id === net.id ? this.player : this.actors.find((o) => o.remote && o.s.id === f.id);
       if (!a) continue;
       a.s.kills = f.k;
+      if (a.remote) {
+        a.spin.t = f.sp ?? 0;
+        a.spin.dir = rollDir(f.sd);
+      }
       a.s.deaths = f.d;
       if (f.alive) a.s.hp = f.hp;
       if (a.netLife === undefined) a.netLife = f.life;
@@ -653,6 +765,7 @@ export class Game {
         this.netRespawn(a, f);
       }
     }
+    if (snap.m) this.netMatchUpdate(snap.m, snap.score);
     if (snap.score && (snap.score.red !== this.score.red || snap.score.blue !== this.score.blue)) {
       this.score = { ...snap.score };
       this.hud.setScore(this.score.red, this.score.blue);
@@ -679,7 +792,13 @@ export class Game {
       s.jumpHeld = last.jh;
       me.fuel = last.fuel;
       me.flying = last.fl;
-      for (const i of net.pending) stepFighter(s, me, s.charId, { forward: i.f, right: i.r, jump: i.j, yaw: i.yaw }, TICK_DT, this.boxes, { ceiling: ARENA.flyCeiling });
+      me.spin.t = last.sp ?? 0;
+      me.spin.charge = last.sc ?? me.spin.charge;
+      me.spin.dir = rollDir(last.sd);
+      for (const i of net.pending) {
+        if (canSpin(s.charId)) stepSpin(me.spin, i.sp ?? 0, TICK_DT);
+        stepFighter(s, me, s.charId, rollInput(me.spin, { forward: i.f, right: i.r, jump: i.j, yaw: i.yaw }), TICK_DT, this.boxes, { ceiling: ARENA.flyCeiling, speedFactor: me.spin.t > 0 ? SPIN.speed : 1 });
+      }
       // Дрібну розбіжність не показуємо стрибком: зсуваємо й «попередню» позицію (рендер інтерполює між ними).
       const err = Math.hypot(s.pos.x - before.x, s.pos.y - before.y, s.pos.z - before.z);
       if (err < 1.5) {
@@ -817,6 +936,8 @@ export class Game {
     if (this.input.locked) document.exitPointerLock();
     this.playing = false;
     this.hud.showOverlay(false);
+    this.hud.showResult(null);
+    this.rules = null;
     this.cancelCharge(this.player);
     this.menu.show();
   }
@@ -852,7 +973,7 @@ export class Game {
       deaths: 0,
       respawnIn: 0,
     };
-    const a: Actor = { s, prev: { x: 0, y: 0, z: 0 }, render: new THREE.Vector3(), view, blob, ring, bot, fireCd: 0, fuel: FLY.fuel, flying: false, flyBurst: 0, smokeT: 0, flameAcc: 0 };
+    const a: Actor = { s, prev: { x: 0, y: 0, z: 0 }, render: new THREE.Vector3(), view, blob, ring, bot, fireCd: 0, fuel: FLY.fuel, flying: false, flyBurst: 0, smokeT: 0, flameAcc: 0, spin: newSpin(), spinHit: new Map() };
     this.actors.push(a);
     this.respawn(a, true);
     return a;
@@ -917,7 +1038,7 @@ export class Game {
     this.acc += dt;
     let steps = 0;
     while (this.acc >= TICK_DT && steps < 6) {
-      this.tick(TICK_DT);
+      if (this.rules?.phase !== 'over') this.tick(TICK_DT);
       this.acc -= TICK_DT;
       steps++;
     }
@@ -937,6 +1058,7 @@ export class Game {
   }
 
   private tick(dt: number) {
+    this.time += dt;
     for (const a of this.actors) {
       const s = a.s;
       a.prev.x = s.pos.x;
@@ -956,6 +1078,7 @@ export class Game {
       }
 
       let input;
+      let spinTrig = 0;
       if (a.dummy) {
         // Манекен: якщо відкинуло — повертається на своє місце, далі стоїть обличчям до гравця.
         const h = a.home ?? s.pos;
@@ -987,17 +1110,22 @@ export class Game {
         s.yaw = input.yaw;
         s.pitch = input.pitch;
         a.bot.fireT -= dt;
-        if (sees && BOT.canShoot && a.bot.fireT <= 0 && a.fireCd <= 0) {
+        // Кувирок уперед, на ворога: шкала повна, ворог видно і він близько.
+        spinTrig = canSpin(s.charId) && a.spin.charge >= 1 && !!target && !!sees && Math.hypot(target.s.pos.x - s.pos.x, target.s.pos.z - s.pos.z) < 7 ? 1 : 0;
+        if (sees && BOT.canShoot && a.bot.fireT <= 0 && a.fireCd <= 0 && a.spin.t <= 0) {
           a.bot.fireT = BOT.fireIntervalMin + Math.random() * (BOT.fireIntervalMax - BOT.fireIntervalMin);
           this.fire(a, target);
         }
       } else {
         const on = this.playing;
         input = { forward: on ? this.input.forward : 0, right: on ? this.input.right : 0, jump: on && this.input.jump, yaw: s.yaw };
+        // Подвійне натискання напрямку — кувирок туди (лише хто вміє; інакше натискання просто губиться).
+        const dbl = this.input.consumeDoubleTap();
+        spinTrig = on && canSpin(s.charId) ? dbl : 0;
         // Онлайн: натискання йдуть на сервер, а в себе рахуємо те саме наперед (передбачення).
-        if (this.net) this.net.push({ f: input.forward, r: input.right, j: input.jump, yaw: s.yaw, pitch: s.pitch });
+        if (this.net) this.net.push({ f: input.forward, r: input.right, j: input.jump, yaw: s.yaw, pitch: s.pitch, sp: spinTrig || undefined });
         if (a.view.kickWindup && a.view.holdKick) this.chargeInput(a, on, dt);
-        else if (on && this.input.fireHeld && a.fireCd <= 0) this.fire(a, null);
+        else if (on && this.input.fireHeld && a.fireCd <= 0 && a.spin.t <= 0) this.fire(a, null);
       }
 
       // Політ: Space у повітрі — тяга вгору, поки є паливо.
@@ -1007,7 +1135,12 @@ export class Game {
         a.flyBurst -= dt;
         if (a.flyBurst > 0) input = { ...input, jump: true };
       }
-      const ev = stepFighter(s, a, s.charId, input, dt, this.boxes, { speedFactor: a.bot ? BOT.speedFactor : 1, ceiling: ARENA.flyCeiling });
+      // У навчанні шкала кувирка заряджається одразу — не чекати.
+      if (this.tutorial && a === this.player && a.spin.t <= 0) a.spin.charge = 1;
+      if (canSpin(s.charId) && stepSpin(a.spin, spinTrig, dt)) this.spinStart(a);
+      const spinning = a.spin.t > 0;
+      const ev = stepFighter(s, a, s.charId, rollInput(a.spin, input), dt, this.boxes, { speedFactor: (a.bot ? BOT.speedFactor : 1) * (spinning ? SPIN.speed : 1), ceiling: ARENA.flyCeiling });
+      if (spinning) this.spinTick(a, dt);
       if (a === this.player && this.tutorial && this.playing) {
         const t = this.tutorial.stats;
         t.move += Math.hypot(s.pos.x - a.prev.x, s.pos.z - a.prev.z);
@@ -1030,6 +1163,154 @@ export class Game {
     }
 
     this.tickProjectiles(dt);
+
+    // Матч з ботами: хто взяв раунд, новий раунд, кінець.
+    if (this.rules && !this.net) {
+      const alive = { red: 0, blue: 0 };
+      for (const a of this.actors) if (a.s.alive) alive[a.s.team]++;
+      this.onMatchEvent(this.rules.step(dt, alive));
+    }
+  }
+
+  // ---------- Кувирок (суперсила Пінгвінатора) ----------
+
+  private spinStart(a: Actor) {
+    a.spinHit.clear();
+    if (a === this.player && this.tutorial) this.tutorial.stats.rolls++;
+    const vol = a === this.player ? 1 : this.volumeFor(a.s.pos);
+    this.sfx.throwWhoosh(vol);
+    if (a === this.player) this.rig.addShake(0.2);
+    // Відштовхнувся — пил з-під ніг.
+    const p = a.s.pos;
+    for (let i = 0; i < 8; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      this.effects.smoke(this.tmpA.set(p.x + Math.cos(ang) * 0.6, p.y + 0.15, p.z + Math.sin(ang) * 0.6), this.tmpB.set(Math.cos(ang) * 2.5, 0.5, Math.sin(ang) * 2.5), 0.45, 0.6, 0xd8d2c8);
+    }
+  }
+
+  /** Поки котиться: повітря завихрюється навколо кулі, позаду — слід; удар тому, в кого влетів (онлайн б'є сервер). */
+  private spinTick(a: Actor, dt: number) {
+    const s = a.s;
+    const c = this.tmpD.set(s.pos.x, s.pos.y + SPIN.radius, s.pos.z);
+    const sp = Math.hypot(s.vel.x, s.vel.z) || 1;
+    const bx = -s.vel.x / sp;
+    const bz = -s.vel.z / sp;
+    // Вихор: клубки повітря по колу навколо кулі, що обтікають її назад.
+    if (Math.random() < dt * 45) {
+      const ang = Math.random() * Math.PI * 2;
+      const y = Math.cos(ang) * 1.7;
+      const side = Math.sin(ang) * 1.7;
+      const at = this.tmpA.set(c.x - bz * side, c.y + y, c.z + bx * side);
+      this.effects.smoke(at, this.tmpB.set(bx * 7, Math.random() - 0.3, bz * 7), 0.28, 0.35, 0xeef4ff);
+    }
+    // Тонкі смужки повітря з боків.
+    for (const k of [-1, 1]) {
+      const at = this.tmpA.set(c.x - bz * 1.6 * k, c.y + (Math.random() - 0.5) * 1.4, c.z + bx * 1.6 * k);
+      this.effects.burst(at, this.tmpB.set(bx, 0, bz), 1, [0xffffff, 0xe6f0ff], { speed: 5, spread: 0.1, size: 0.04, life: 0.25, gravity: 0 });
+    }
+    if (s.grounded && Math.random() < dt * 14) this.effects.smoke(this.tmpA.set(s.pos.x, s.pos.y + 0.1, s.pos.z), this.tmpB.set(bx * 2, 0.8, bz * 2), 0.4, 0.5, 0xd8d2c8);
+    if (this.net) return;
+    for (const o of this.actors) {
+      if (o === a || !o.s.alive || o.s.team === s.team) continue;
+      const dx = o.s.pos.x - s.pos.x;
+      const dz = o.s.pos.z - s.pos.z;
+      const r = SPIN.radius + (o.view.hitRadius ?? PLAYER.radius);
+      if (dx * dx + dz * dz > r * r || Math.abs(o.s.pos.y - s.pos.y) > 3.5) continue;
+      if ((a.spinHit.get(o) ?? -1) > this.time) continue;
+      a.spinHit.set(o, this.time + SPIN.hitEvery);
+      const dir = this.tmpC.set(dx || 0.01, 0, dz).normalize();
+      if (a === this.player && this.tutorial && o.dummy) this.tutorial.stats.rollHits++;
+      this.damage(a, o, SPIN.damage * (a.bot ? BOT_DAMAGE_SCALE : 1), dir.clone(), SPIN.knock);
+      const at = this.tmpA.set(o.s.pos.x, o.s.pos.y + 1.2, o.s.pos.z);
+      this.effects.burst(at, dir, 14, [0xffffff, 0xffe08a], { speed: 7, spread: 0.8, size: 0.07, life: 0.35 });
+      this.sfx.hit();
+      if (a === this.player) this.rig.addShake(0.3);
+    }
+  }
+
+  // ---------- Матч: раунди / до N вбивств ----------
+
+  /** Підпис під рахунком угорі. */
+  private matchNote() {
+    const r = this.rules;
+    this.hud.setMatchNote(!r ? null : r.kind === 'rounds' ? `РАУНД ${r.round} · ДО ${r.goal}` : `ДО ${r.goal} ВБИВСТВ`);
+  }
+
+  /** Напис на початку матчу / раунду. */
+  private roundIntro() {
+    const r = this.rules;
+    if (!r) return;
+    if (r.kind === 'rounds') this.hud.showBanner(r.round === 1 ? `До ${r.goal} перемог` : `Рахунок ${this.score.red} : ${this.score.blue}`, `Раунд ${r.round}`);
+    else this.hud.showBanner('Дуель', `До ${r.goal} вбивств`);
+  }
+
+  private onMatchEvent(ev: MatchEvent) {
+    const r = this.rules;
+    if (!r || !ev) return;
+    if (ev === 'roundEnd') {
+      this.hud.setScore(this.score.red, this.score.blue);
+      this.world.setVote(this.score.red, this.score.blue);
+      if (r.kind === 'rounds') {
+        const mine = r.winner === this.player.s.team;
+        this.hud.showBanner(`Раунд ${r.round}`, !r.winner ? 'Нічия' : mine ? 'Раунд ваш' : 'Раунд суперників', r.winner, 2.6);
+      }
+    } else if (ev === 'newRound') {
+      if (!this.net) this.resetRound();
+      this.matchNote();
+      this.roundIntro();
+    } else if (ev === 'over') this.endMatch();
+  }
+
+  /** Новий раунд (гра з ботами): снаряди геть, усі знову на своїх точках. */
+  private resetRound() {
+    this.cancelCharge(this.player);
+    for (const lp of this.projectiles) this.scene.remove(lp.mesh);
+    this.projectiles.length = 0;
+    for (const t of this.tosses) this.scene.remove(t.mesh);
+    this.tosses.length = 0;
+    for (const a of this.actors) this.respawn(a, true);
+    this.hud.setHp(PLAYER.maxHp);
+  }
+
+  /** Кінець матчу: світ зупиняється, курсор вільний, підсумок. */
+  private endMatch() {
+    const r = this.rules;
+    if (!r) return;
+    this.cancelCharge(this.player);
+    this.playing = false;
+    if (this.input.locked) document.exitPointerLock();
+    this.hud.showOverlay(false);
+    this.hud.setDead(null);
+    const win = r.winner === this.player.s.team;
+    this.sfx.kill();
+    this.hud.showResult({
+      title: win ? 'Перемога' : 'Поразка',
+      win,
+      red: this.score.red,
+      blue: this.score.blue,
+      rows: [...this.actors]
+        .sort((a, b) => (a.s.team === b.s.team ? b.s.kills - a.s.kills : a.s.team === 'red' ? -1 : 1))
+        .map((a) => ({ name: a === this.player ? `${getChar(a.s.charId).name} (ти)` : a.s.name, team: a.s.team, k: a.s.kills, d: a.s.deaths })),
+      again: !this.net,
+    });
+  }
+
+  /** Онлайн: сервер прислав стан матчу — показуємо зміни (раунд узято, новий раунд, кінець). */
+  private netMatchUpdate(m: NetMatch, score: Record<Team, number>) {
+    const r = this.rules;
+    const prev = this.netMatch;
+    this.netMatch = m;
+    if (!r) return;
+    r.round = m.round;
+    r.phase = m.phase;
+    r.winner = m.winner;
+    r.score.red = score.red;
+    r.score.blue = score.blue;
+    if (!prev || (prev.phase === m.phase && prev.round === m.round)) return;
+    this.score = { ...score };
+    if (m.phase === 'roundEnd') this.onMatchEvent('roundEnd');
+    else if (m.phase === 'fight' && m.round !== prev.round) this.onMatchEvent('newRound');
+    else if (m.phase === 'over') this.onMatchEvent('over');
   }
 
   // ---------- Зброя ----------
@@ -1425,6 +1706,19 @@ export class Game {
     let egg: THREE.Object3D | undefined;
     let chick: THREE.Object3D | undefined;
     if (w.kind === 'flamingo' && this.flamingoModel) mesh = this.flamingoModel.clone(true);
+    if (w.kind === 'penguin' && this.penguinModel) {
+      // Обгортка: зовнішня група дивиться вздовж польоту, внутрішня — кружляє.
+      mesh = new THREE.Group();
+      const spinner = this.penguinModel.clone(true);
+      spinner.name = 'spinner';
+      if (this.penguinFlyMat) {
+        const fm = this.penguinFlyMat;
+        spinner.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).material = fm;
+        });
+      }
+      mesh.add(spinner);
+    }
     if (w.kind === 'egg' && this.eggModel) {
       mesh = new THREE.Group();
       egg = this.eggModel.clone(true);
@@ -1436,12 +1730,41 @@ export class Game {
       }
     }
     // Снаряди крупніші, ніж у руці, щоб у польоті було видно, що летить.
-    mesh.scale.setScalar(w.kind === 'flamingo' ? 2 : w.kind === 'egg' ? 3.3 * size : 1.6);
+    mesh.scale.setScalar(w.kind === 'flamingo' ? 2 : w.kind === 'egg' ? 3.3 * size : w.kind === 'penguin' ? PENGUIN_SIZE : 1.6);
     mesh.position.copy(from);
     this.scene.add(mesh);
     const lp: LiveProjectile = { p, owner, mesh, prev: { ...p.pos }, lamp: mesh.getObjectByName('lamp') ?? null, egg, chick, hatched: false };
     this.projectiles.push(lp);
     return lp;
+  }
+
+  /**
+   * Пінгвін летить так швидко, що горить: дзьобом уперед, крутиться «гвинтом» і перекидається,
+   * спереду полум'я, за ним — шлейф диму й іскри.
+   */
+  private penguinFlight(lp: LiveProjectile, v: THREE.Vector3, dt: number) {
+    const m = lp.mesh;
+    m.lookAt(m.position.x - v.x, m.position.y - v.y, m.position.z - v.z);
+    const spinner = m.getObjectByName('spinner');
+    if (spinner) {
+      const age = lp.p.age;
+      // Летить ногами донизу, дзьобом уперед, махає ластами; трохи погойдується з боку на бік.
+      spinner.quaternion.copy(PENGUIN_FLY_Q);
+      spinner.rotateX(Math.sin(age * 9) * 0.14);
+    }
+    const back = this.tmpB.copy(v).normalize().negate();
+    const pos = m.position;
+    // Спершу видно, що це пінгвін; від тертя він загоряється лише за мить, і вогонь — лише язиками ззаду.
+    const fire = THREE.MathUtils.clamp((lp.p.age - 0.3) / 0.4, 0, 1);
+    if (fire > 0 && Math.random() < 0.35 + fire * 0.5) {
+      const j = this.tmpC.set((Math.random() - 0.5) * 0.45, (Math.random() - 0.5) * 0.45, (Math.random() - 0.5) * 0.45);
+      this.effects.flame(this.tmpD.copy(pos).addScaledVector(back, 0.25 + Math.random() * 0.5).add(j), this.tmpC.copy(back).multiplyScalar(3 + Math.random() * 2), (0.3 + Math.random() * 0.2) * fire, 0.18);
+    }
+    // Дим — тонший і теж не одразу.
+    if (fire > 0 && Math.random() < dt * 22 * fire) this.effects.smoke(this.tmpD.copy(pos).addScaledVector(back, 0.7), this.tmpC.copy(back).multiplyScalar(1.5).setY(1), 0.45, 1.3, 0x3a3634);
+    if (fire > 0.5 && Math.random() < 0.25) this.effects.burst(pos, back, 1, [0xffd27a, 0xff9a2e], { speed: 3, spread: 0.6, size: 0.06, life: 0.35, gravity: -1 });
+    // Перша пір'їна-дві відлітають ще в польоті.
+    if (Math.random() < dt * 6) this.feathers.burst(pos, 1, [0x1d1f24, 0xf4f1ea], 0.35);
   }
 
   /** На змаху вниз — з кінчиків крил легкі хмаринки повітря, що йдуть униз і назад. */
@@ -1469,6 +1792,9 @@ export class Game {
     this.flapT += dt * FLAP_HZ * Math.PI * 2;
     const ph = Math.sin(this.flapT);
     this.flapU.value = 0.15 + ph * 0.75;
+    // Пінгвін: у польоті б'є ластами часто й широко (як птах), у руці — ледь ворушить.
+    this.wingFly.value = 0.55 + Math.sin(this.flapT * 2.6) * 0.75;
+    this.wingIdle.value = 0.12 + Math.sin(this.flapT * 0.5) * 0.1;
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const lp = this.projectiles[i]!;
       lp.prev = { ...lp.p.pos };
@@ -1550,8 +1876,11 @@ export class Game {
         this.shakeNear(ev.pos, 0.5);
         break;
       case 'penguin':
-        this.effects.explosion(pos, w.blast * 0.8, 0xffc070);
+        this.effects.explosion(pos, w.blast * 0.8, 0xffb060);
         this.effects.burst(pos, n, 30, [0x1d1f24, 0xf4f1ea, 0xff9a2e, 0xffe08a], { speed: 10, spread: 1.3, size: 0.1, life: 0.8 });
+        // Від пінгвіна лишається хмара пір'я — чорного, білого й трохи обгорілого.
+        this.feathers.burst(pos, 70, [0x1d1f24, 0x2a2c33, 0xf4f1ea, 0xffffff, 0x6b5a4a, 0xffb347], 1.1);
+        this.effects.smoke(pos, this.tmpB.set(0, 2, 0), 1.4, 2.2, 0x3a3634);
         this.effects.decal(pos, n, 0x141414, 5);
         this.sfx.boom(vol);
         this.shakeNear(ev.pos, 0.6);
@@ -1695,7 +2024,8 @@ export class Game {
     victim.s.alive = false;
     victim.s.hp = 0;
     victim.s.deaths++;
-    victim.s.respawnIn = RESPAWN_DELAY;
+    // У раундах загиблий чекає наступного раунду.
+    victim.s.respawnIn = this.rules && !this.rules.respawns ? Infinity : RESPAWN_DELAY;
     if (killer && killer !== victim) {
       killer.s.kills++;
       killer.view.celebrate?.();
@@ -1714,10 +2044,12 @@ export class Game {
         taunts[(Math.random() * taunts.length) | 0]!,
         getChar(killer.s.charId).color,
       );
-      this.score[killer.s.team]++;
-      this.hud.setScore(this.score.red, this.score.blue);
-      this.world.setVote(this.score.red, this.score.blue);
+      if (!this.rules) this.score[killer.s.team]++;
     }
+    // Рахунок матчу (онлайн його веде сервер).
+    if (this.rules && !this.net) this.rules.onKill(victim.s.team, killer?.s.team ?? null);
+    this.hud.setScore(this.score.red, this.score.blue);
+    this.world.setVote(this.score.red, this.score.blue);
     const shrinker = !!getChar(victim.s.charId).canFly;
     if (shrinker) {
       // Санич не відлітає: стискається на місці до нуля й розтікається зеленою калюжею.
@@ -1746,7 +2078,7 @@ export class Game {
     this.hud.killfeed(killer?.s.name ?? 'Гравітація', killer?.s.team ?? victim.s.team, victim.s.name, victim.s.team);
     if (victim === this.player) {
       this.hud.setHp(0);
-      this.hud.setDead(RESPAWN_DELAY);
+      this.hud.setDead(victim.s.respawnIn);
       this.rig.addShake(0.6);
     }
   }
@@ -1826,8 +2158,11 @@ export class Game {
         pitch: s.pitch,
         ready: 1 - Math.max(0, a.fireCd) / w.cooldown,
         flying: a.flying,
+        roll: a.spin.t > 0 && a.spin.dir ? { k: 1 - a.spin.t / SPIN.duration, f: ROLL_VEC[a.spin.dir]![0], r: ROLL_VEC[a.spin.dir]![1] } : undefined,
       });
       this.emitSmoke(a, dt);
+      // Відкусив пончик — крихти й посипка з рота.
+      if (a.view.popBite?.(this.tmpA)) this.effects.burst(this.tmpA, this.tmpB.set(0, 0.4, 0), 10, [0xd99a55, 0xff5fae, 0xffe14a, 0x4fd1ff, 0xc2122a], { speed: 2.2, spread: 1.4, size: 0.045, life: 0.7, gravity: 9 });
 
       const g = this.groundUnder(a.render);
       a.view.groundY = Math.max(g, 0);
@@ -1849,14 +2184,8 @@ export class Game {
         lp.prev.z + (p.pos.z - lp.prev.z) * alpha,
       );
       const v = this.tmpA.set(p.vel.x, p.vel.y, p.vel.z);
-      if (p.kind === 'penguin') {
-        // Пінгвін летить «стоячи» й крутиться; лампочка блимає частіше перед вибухом.
-        lp.mesh.rotation.set(0, p.spin, Math.sin(p.spin * 2) * 0.3);
-        if (lp.lamp) {
-          const left = WEAPONS.penguin.fuse - p.age;
-          lp.lamp.visible = Math.sin(p.age * (8 + (1 - left / WEAPONS.penguin.fuse) * 40)) > 0;
-        }
-      } else {
+      if (p.kind === 'penguin') this.penguinFlight(lp, v, dt);
+      else {
         // Яйце зривається з руки маленьким (як у кисті) і за мить виростає до «польотного» розміру.
         if (lp.egg && (p.size ?? 1) === 1) lp.mesh.scale.setScalar(3.3 * (p.size ?? 1) * Math.min(1, 0.5 + (p.age / 0.18) * 0.5));
         lp.mesh.lookAt(lp.mesh.position.x - v.x, lp.mesh.position.y - v.y, lp.mesh.position.z - v.z);
@@ -1887,11 +2216,13 @@ export class Game {
     this.tickCharge(dt);
     this.tickInHand(dt);
     this.effects.update(dt);
+    this.feathers.update(dt);
     this.hud.setHp(p.s.hp);
     for (const a of this.actors) this.hud.updateFighter(a.s.id, a.s.hp, a.s.alive, a.s.respawnIn);
     const pw = WEAPONS[getChar(p.s.charId).weapon];
     this.hud.setWeapon(pw.name, 1 - Math.max(0, p.fireCd) / pw.cooldown);
     this.hud.setFuel(getChar(p.s.charId).canFly ? p.fuel / FLY.fuel : null);
+    this.hud.setSuper(canSpin(p.s.charId) ? (p.spin.t > 0 ? -p.spin.t / SPIN.duration : p.spin.charge) : null);
     this.hud.update(dt, Math.hypot(p.s.vel.x, p.s.vel.z));
     this.world.update?.(dt, this.rig.camera);
     this.renderer.render(this.scene, this.rig.camera);
